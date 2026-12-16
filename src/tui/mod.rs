@@ -1,6 +1,6 @@
-//! Interactive TUI mode — launched when `qvm` is run with no subcommand.
+//! Interactive TUI mode — launched when `vm` is run with no subcommand.
 //!
-//! The CLI is still the source of truth for what qvm can do. This module
+//! The CLI is still the source of truth for what vm can do. This module
 //! is a thin presenter on top of the same `commands::*` functions used by
 //! the CLI — every action you can take in the TUI corresponds to a CLI
 //! command you could have typed.
@@ -16,28 +16,28 @@
 //! and have no terminal side-effects, so they unit-test cleanly.
 
 pub mod app;
-mod events;
-mod forms;
+pub mod events;
+pub mod forms;
 pub mod onboard;
 pub mod refresh;
 pub mod theme;
-mod ui;
+pub mod ui;
 
-use crate::cmd::run_tty;
 use crate::config::Config;
 use crate::error::Result;
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, Event},
     execute,
-    terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    },
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
     io::stdout,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -85,10 +85,10 @@ fn main_loop(
 
     // Background refresh worker. The shared selected-name lets the worker
     // refresh dominfo for whichever row the user is looking at.
-    let selected: Arc<Mutex<Option<String>>> =
-        Arc::new(Mutex::new(app.selected_name()));
+    let selected: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(app.selected_name()));
+    let generation = Arc::new(AtomicU64::new(app.refresh_generation));
     let (tx, rx) = mpsc::channel::<refresh::RefreshMsg>();
-    let _worker = refresh::spawn(cfg.clone(), selected.clone(), tx);
+    let _worker = refresh::spawn(cfg.clone(), selected.clone(), tx, Arc::clone(&generation));
 
     while !app.should_quit {
         terminal.draw(|f| ui::draw(f, &mut app)).map_err(io_err)?;
@@ -98,7 +98,7 @@ fn main_loop(
         // non-blocking so the event-poll cadence below stays responsive.
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                refresh::RefreshMsg::Starting    => app.is_refreshing = true,
+                refresh::RefreshMsg::Starting => app.is_refreshing = true,
                 refresh::RefreshMsg::Result(res) => app.apply_async_refresh(res),
             }
         }
@@ -107,6 +107,7 @@ fn main_loop(
             if let Event::Key(k) = event::read().map_err(io_err)? {
                 let action = events::map_key(&app, k);
                 handle_action(&mut app, action, cfg, terminal)?;
+                generation.store(app.refresh_generation, Ordering::SeqCst);
             }
             // Non-key events (resize, paste, focus) are intentionally
             // ignored. Mouse events can't reach us — capture is disabled.
@@ -135,25 +136,30 @@ fn handle_action(
 ) -> Result<()> {
     use events::Action;
 
+    // Any key can change state; invalidate background snapshots already in
+    // flight so an old "shut off" cannot overwrite a just-started VM.
+    app.refresh_generation = app.refresh_generation.wrapping_add(1);
     match action {
         Action::Console => {
             if let Some(name) = app.selected_name() {
-                // virsh console is interactive — needs inherited stdin to read
-                // keypresses. run_inherit's Stdio::null on stdin gave a fatal
-                // "Cannot run interactive console without a controlling TTY".
-                suspend(terminal, || {
-                    println!("(Press Ctrl-] to leave the console and return to qvm.)");
-                    run_tty("virsh", ["console", &name])
-                })?;
-                app.toast_ok(format!("Returned from console of '{name}'"));
+                let result = suspend(terminal, || {
+                    println!("(Press Ctrl-] to leave the console and return to vm.)");
+                    crate::commands::console::run(cfg, &name)
+                });
+                match result {
+                    Ok(()) => app.toast_ok(format!("Returned from console of '{name}'")),
+                    Err(e) => app.toast_err(format!("console '{name}' failed: {e}")),
+                }
                 app.refresh(cfg);
             }
         }
         Action::Browser => {
             if let Some(name) = app.selected_name() {
-                let result = suspend(terminal, ||
-                    crate::commands::vnc::run(cfg, &name, /*open*/ false, /*browser*/ true)
-                );
+                let result = suspend(terminal, || {
+                    crate::commands::vnc::run(
+                        cfg, &name, /*open*/ false, /*browser*/ true,
+                    )
+                });
                 match result {
                     Ok(()) => app.toast_ok(format!("Closed browser bridge for '{name}'")),
                     Err(e) => app.toast_err(format!("browser '{name}' failed: {e}")),
@@ -171,48 +177,58 @@ fn handle_action(
             };
             let name = args.name.clone();
             let res = suspend(terminal, || crate::commands::create::run(cfg, args));
+            let ok = res.is_ok();
             match res {
                 Ok(()) => app.toast_ok(format!("Created '{name}'")),
                 Err(e) => app.toast_err(format!("create '{name}' failed: {e}")),
             }
             app.refresh(cfg);
+            if ok {
+                app.apply(Action::CloseToDetail, cfg);
+            }
         }
         Action::SnapshotsNew => {
             let vm = app.snapshots.vm_name.clone();
-            if vm.is_empty() { return Ok(()); }
+            if vm.is_empty() {
+                return Ok(());
+            }
             let snap_name = timestamp_snap_name();
-            match crate::commands::snap::create_silent(&vm, &snap_name, /*quiesce*/ false) {
+            let res = suspend(terminal, || {
+                crate::commands::snap::create_silent(cfg, &vm, &snap_name, /*quiesce*/ false)
+            });
+            match res {
                 Ok(()) => app.toast_ok(format!("Created snapshot '{snap_name}' on '{vm}'")),
                 Err(e) => app.toast_err(format!("snapshot create failed: {e}")),
             }
-            app.refresh_snapshots();
+            app.refresh_snapshots(cfg);
         }
         Action::SnapshotsConfirm => {
-            // SUSPEND BOUNDARY: every snapshot op currently called from
-            // here (snapshot-create-as without --disk-only, snapshot-revert,
-            // snapshot-delete) is virsh metadata-only and sub-second, so
-            // running inline against the alt-screen is safe. If a future
-            // change adds an op that takes seconds — external `--disk-only`
-            // snapshots driving qemu-img convert, or `blockcommit` to merge
-            // an overlay back — that path MUST wrap the call in
-            // `suspend(terminal, || …)` like the create / resize / console
-            // paths above. Otherwise the screen will freeze with no progress.
+            // Snapshot operations can block for seconds (savevm/loadvm may
+            // serialize guest RAM), so release the alt-screen around them.
             use crate::tui::app::SnapshotConfirm;
             let vm = app.snapshots.vm_name.clone();
             let Some(snap) = app.snapshots.selected_snap().map(str::to_string) else {
                 app.snapshots.confirm = None;
                 return Ok(());
             };
-            match app.snapshots.confirm {
+            let confirm = app.snapshots.confirm;
+            match confirm {
                 Some(SnapshotConfirm::Revert) => {
-                    // run --inherit blocks ratatui; revert is fast (<1s typical).
-                    match crate::commands::snap::revert_silent(&vm, &snap, /*running*/ false) {
+                    let res = suspend(terminal, || {
+                        crate::commands::snap::revert_silent(
+                            cfg, &vm, &snap, /*running*/ false,
+                        )
+                    });
+                    match res {
                         Ok(()) => app.toast_ok(format!("Reverted '{vm}' to '{snap}'")),
                         Err(e) => app.toast_err(format!("revert failed: {e}")),
                     }
                 }
                 Some(SnapshotConfirm::Delete) => {
-                    match crate::commands::snap::remove_silent(&vm, &snap) {
+                    let res = suspend(terminal, || {
+                        crate::commands::snap::remove_silent(cfg, &vm, &snap)
+                    });
+                    match res {
                         Ok(()) => app.toast_ok(format!("Deleted snapshot '{snap}'")),
                         Err(e) => app.toast_err(format!("delete failed: {e}")),
                     }
@@ -220,7 +236,7 @@ fn handle_action(
                 None => {} // no-op if somehow Confirm fires with no pending state
             }
             app.snapshots.confirm = None;
-            app.refresh_snapshots();
+            app.refresh_snapshots(cfg);
             // Selected VM may have changed state (revert can shut down or start)
             app.refresh(cfg);
         }
@@ -233,11 +249,15 @@ fn handle_action(
                 }
             };
             let res = apply_resize(cfg, terminal, &plan);
+            let ok = res.is_ok();
             match res {
                 Ok(summary) => app.toast_ok(format!("Resized '{}': {summary}", plan.name)),
-                Err(e)      => app.toast_err(format!("resize '{}' failed: {e}", plan.name)),
+                Err(e) => app.toast_err(format!("resize '{}' failed: {e}", plan.name)),
             }
             app.refresh(cfg);
+            if ok {
+                app.apply(Action::CloseToDetail, cfg);
+            }
         }
         other => {
             // Pure state mutations: delete confirm, start/stop/restart, mode
@@ -248,13 +268,10 @@ fn handle_action(
     Ok(())
 }
 
-/// Release the terminal so a child process (virsh console, qemu-img convert,
+/// Release the terminal so a child process (serial console, qemu-img convert,
 /// websockify, ssh) can render normally with progress bars, then restore
 /// the TUI on return.
-fn suspend<F, R>(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    f: F,
-) -> R
+fn suspend<F, R>(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, f: F) -> R
 where
     F: FnOnce() -> R,
 {
@@ -269,8 +286,7 @@ where
 
 /// Execute the resize plan from the inline form.
 ///
-/// CPU + RAM changes are inline (set_cpu / set_ram both apply via `virsh
-/// setvcpus --config`, take effect on next reboot — no shutdown needed).
+/// CPU + RAM changes update the VM metadata (take effect on next start).
 /// Disk grow requires the VM to be stopped; `resources::resize_disk`
 /// handles the stop/wait/grow flow itself but it also prompts on stdin,
 /// so we suspend ratatui around the disk path.
@@ -282,11 +298,11 @@ fn apply_resize(
     let mut applied: Vec<String> = Vec::new();
 
     if plan.cpus != plan.orig_cpus {
-        crate::commands::resources::set_cpu(&plan.name, plan.cpus)?;
+        crate::commands::resources::set_cpu(cfg, &plan.name, plan.cpus)?;
         applied.push(format!("CPU {}→{}", plan.orig_cpus, plan.cpus));
     }
     if plan.memory_gb != plan.orig_memory_gb {
-        crate::commands::resources::set_ram(&plan.name, plan.memory_gb)?;
+        crate::commands::resources::set_ram(cfg, &plan.name, plan.memory_gb)?;
         applied.push(format!("RAM {}→{}G", plan.orig_memory_gb, plan.memory_gb));
     }
     if plan.disk_gb != plan.orig_disk_gb {

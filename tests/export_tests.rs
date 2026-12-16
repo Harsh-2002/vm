@@ -1,11 +1,11 @@
-use qvm::commands::export::Meta;
+use vm::commands::export::Meta;
 
 #[test]
 fn meta_parses_full_file() {
     let raw = r#"
 name         = "web01"
 arch         = "x86_64"
-qvm_version  = "0.1.0"
+vm_version  = "0.1.0"
 exported_at  = "2026-05-21T10:00:00Z"
 export_mode  = "live"
 source_host  = "aether"
@@ -13,6 +13,7 @@ distro_hint  = "debian:13"
 cpus         = 2
 memory_gb    = 4
 disk_gb      = 50
+uefi         = true
 disk_sha256  = "deadbeef"
 "#;
     let m = Meta::parse(raw);
@@ -22,6 +23,7 @@ disk_sha256  = "deadbeef"
     assert_eq!(m.cpus, Some(2));
     assert_eq!(m.memory_gb, Some(4));
     assert_eq!(m.disk_gb, Some(50));
+    assert_eq!(m.uefi, Some(true));
     assert_eq!(m.disk_sha256.as_deref(), Some("deadbeef"));
 }
 

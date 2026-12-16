@@ -6,7 +6,7 @@ name: build
 # prior GitHub Release. See CLAUDE.md § "Release policy" for the rules.
 #
 # This workflow still cross-compiles for amd64 *and* arm64 so we catch
-# ARM-only build breakage on every push — qvm explicitly supports both.
+# ARM-only build breakage on every push — vm explicitly supports both.
 
 on:
   push:
@@ -93,13 +93,13 @@ jobs:
 
       - name: Verify binary is statically linked
         run: |
-          file target/${{ matrix.target }}/release/qvm
-          file target/${{ matrix.target }}/release/qvm | grep -q "static-pie linked\|statically linked"
-          ldd target/${{ matrix.target }}/release/qvm 2>&1 | grep -qE "not a dynamic executable|statically linked"
-          ls -lh target/${{ matrix.target }}/release/qvm
+          file target/${{ matrix.target }}/release/vm
+          file target/${{ matrix.target }}/release/vm | grep -q "static-pie linked\|statically linked"
+          ldd target/${{ matrix.target }}/release/vm 2>&1 | grep -qE "not a dynamic executable|statically linked"
+          ls -lh target/${{ matrix.target }}/release/vm
 
       - name: Smoke test (amd64 only — runner can't exec arm64)
         if: matrix.short == 'amd64'
         run: |
-          target/${{ matrix.target }}/release/qvm --version
-          target/${{ matrix.target }}/release/qvm --help
+          target/${{ matrix.target }}/release/vm --version
+          target/${{ matrix.target }}/release/vm --help

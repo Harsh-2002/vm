@@ -6,44 +6,42 @@ set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
 require_root
-require_qvm
+require_vm
 require_kvm
-require_bridge
 
-# OVMF must be installed for UEFI guests.
 have_ovmf=0
-for d in /usr/share/OVMF /usr/share/edk2 /usr/share/qemu/firmware; do
+for d in /usr/share/OVMF /usr/share/edk2 /usr/share/qemu/firmware /usr/share/AAVMF; do
     [ -e "$d" ] && have_ovmf=1
 done
 [ $have_ovmf -eq 1 ] || skip "no OVMF/edk2 firmware found; install 'ovmf'"
 
-NAME="qvmtest-04-alpine"
+NAME="vmtest-04-alpine"
+USER_NAME="vmtest"
+PASS="vmtest-pass-123"
 cleanup_on_exit "$NAME"
 nuke "$NAME"
 
-qvm pull alpine:3.20 >/dev/null 2>&1 || true
-qvm run "$NAME" alpine:3.20 -c 1 -m 1 -s 8 --no-autostart >/dev/null
+vm pull alpine:3.25 >/dev/null 2>&1 || true
+vm run "$NAME" alpine:3.25 -u "$USER_NAME" -p "$PASS" -c 1 -m 1 -s 8 --no-autostart >/dev/null
 
-if qvm ls | grep -q "$NAME"; then pass "alpine VM listed"
+if vm ls | grep -q "$NAME"; then pass "alpine VM listed"
 else fail "alpine VM missing from ls"
 fi
 
 note "waiting for SSH (up to 180s, UEFI boot is slower)..."
-ip="$(wait_for_ssh "$NAME" 180)" \
-    || fail "alpine UEFI VM never reached SSH - check /var/log/libvirt/qemu/${NAME}.log"
-pass "alpine UEFI VM booted at $ip"
+sshline="$(wait_for_ssh "$NAME" 180)" \
+    || fail "alpine UEFI VM never reached SSH - check vm inspect $NAME"
+pass "alpine UEFI VM booted ($sshline)"
 
-# Verify the domain has a UEFI NVRAM file (the bug the bash predecessor hit).
-if virsh dumpxml "$NAME" | grep -qi 'nvram'; then
+if [ -f /var/lib/vm/cloudinit/"$NAME"/nvram.fd ]; then
     pass "UEFI NVRAM provisioned"
 else
-    fail "expected NVRAM in dumpxml but found none"
+    fail "expected per-VM nvram.fd but found none"
 fi
 
-# Delete must handle NVRAM cleanup.
-qvm rm "$NAME" -f >/dev/null
-if qvm ls | grep -q "$NAME"; then
-    fail "alpine VM still defined after rm (NVRAM bug regressed)"
+vm rm "$NAME" -f >/dev/null
+if vm ls | grep -q "$NAME"; then
+    fail "alpine VM still defined after rm (NVRAM cleanup bug)"
 else
     pass "alpine UEFI VM cleanly deleted (NVRAM included)"
 fi

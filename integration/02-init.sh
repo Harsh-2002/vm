@@ -1,38 +1,36 @@
 #!/usr/bin/env bash
-# 02-init.sh - qvm init creates config, prepares directories, distros are listed.
+# 02-init.sh - vm init creates config, prepares directories, distros are listed.
 
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
 require_root
-require_qvm
+require_vm
 
-# Bare `qvm init` opens the TUI wizard (interactive); the test harness
-# uses --yes for the silent path. Either way, this is idempotent only
-# when --force is added, but for a fresh host we just want a config to
-# exist after running it.
-if [ -f /etc/qvm/config.toml ]; then
-    pass "config already exists at /etc/qvm/config.toml (leaving it)"
+# Bare `vm init` opens the TUI wizard (interactive); the test harness
+# uses --yes for the silent path.
+if [ -f /etc/vm/config.yml ]; then
+    pass "config already exists at /etc/vm/config.yml (leaving it)"
 else
-    qvm init --yes >/dev/null 2>&1
-    if [ -f /etc/qvm/config.toml ]; then
-        pass "config written to /etc/qvm/config.toml"
+    vm init --yes >/dev/null 2>&1
+    if [ -f /etc/vm/config.yml ]; then
+        pass "config written to /etc/vm/config.yml"
     else
-        fail "qvm init --yes did not create /etc/qvm/config.toml"
+        fail "vm init --yes did not create /etc/vm/config.yml"
     fi
 fi
 
-# Distros should print at least the 5 baked-in ones.
-n="$(qvm distros | tail -n +2 | wc -l)"
-if [ "$n" -ge 5 ]; then
-    pass "distros listed (>=5 entries: $n)"
+# Distros should print the baked-in set (arm64 has 9: Arch is x86_64-only).
+n="$(vm distros | tail -n +2 | wc -l)"
+if [ "$n" -ge 9 ]; then
+    pass "distros listed (>=9 entries: $n)"
 else
-    fail "expected >=5 distros, got $n"
+    fail "expected >=9 distros, got $n"
 fi
 
 # Data dirs created.
-for d in /var/lib/qvm/images /var/lib/qvm/vms /var/lib/qvm/cloudinit; do
+for d in /var/lib/vm/images /var/lib/vm/vms /var/lib/vm/cloudinit /run/vm; do
     if [ -d "$d" ]; then pass "data dir present: $d"
     else fail "missing data dir: $d"
     fi

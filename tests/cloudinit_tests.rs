@@ -2,8 +2,8 @@
 //! every contract item: hostname, login user, password hash, SSH keys for
 //! both user and root, the first-boot script, and the GRUB timeout.
 
-use qvm::cloudinit::Seed;
 use std::path::Path;
+use vm::cloudinit::Seed;
 
 // We can't actually run cloud-init in a test, but we can verify the YAML
 // structure and confirm distro-agnostic guarantees.
@@ -31,13 +31,24 @@ fn default_seed<'a>(name: &'a str, user: &'a str, shell: &'a str, keys: &'a [Str
     }
 }
 
-
 #[test]
 fn user_data_starts_with_cloud_config_marker() {
     let keys = vec!["ssh-ed25519 AAAA test".to_string()];
     let s = default_seed("web01", "dev", "/bin/bash", &keys);
     let ud = user_data(&s);
-    assert!(ud.starts_with("#cloud-config\n"), "must begin with #cloud-config marker");
+    assert!(
+        ud.starts_with("#cloud-config\n"),
+        "must begin with #cloud-config marker"
+    );
+}
+
+#[test]
+fn reserved_word_vm_name_is_yaml_safe() {
+    let keys = vec!["ssh-ed25519 AAAA test".to_string()];
+    let s = default_seed("true", "u", "/bin/bash", &keys);
+    let ud = user_data(&s);
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&ud).expect("valid YAML");
+    assert_eq!(parsed["hostname"].as_str(), Some("true"));
 }
 
 #[test]
@@ -45,7 +56,7 @@ fn user_data_contains_hostname_and_user() {
     let keys = vec!["ssh-ed25519 AAAA test".to_string()];
     let s = default_seed("myhost", "myuser", "/bin/bash", &keys);
     let ud = user_data(&s);
-    assert!(ud.contains("hostname: myhost"));
+    assert!(ud.contains("hostname: 'myhost'"));
     assert!(ud.contains("- name: myuser"));
     assert!(ud.contains("- name: root"));
 }
@@ -62,11 +73,17 @@ fn ssh_keys_present_for_both_user_and_root() {
     // Both keys must appear at least twice (once for user, once for root)
     for key in &keys {
         let count = ud.matches(key.as_str()).count();
-        assert!(count >= 2, "key '{key}' appears {count} times, expected ≥2 (user + root)");
+        assert!(
+            count >= 2,
+            "key '{key}' appears {count} times, expected ≥2 (user + root)"
+        );
     }
     // `ssh_authorized_keys:` should appear at least twice (one block per user)
     let blocks = ud.matches("ssh_authorized_keys:").count();
-    assert!(blocks >= 2, "expected 2 ssh-authorized-keys blocks, found {blocks}");
+    assert!(
+        blocks >= 2,
+        "expected 2 ssh-authorized-keys blocks, found {blocks}"
+    );
 }
 
 #[test]
@@ -76,15 +93,19 @@ fn empty_ssh_key_list_still_valid_yaml() {
     let ud = user_data(&s);
     // Empty list must be `[]` not bare colon (YAML invalid otherwise)
     assert!(ud.contains("ssh_authorized_keys:"));
-    // No raw `ssh_authorized_keys:\n  - name:` (which would mean we tried to nest user blocks under keys list)
-    assert!(!ud.contains("ssh_authorized_keys:\n  - name:"), "key block followed immediately by name: would be malformed");
+    let parsed: serde_yaml::Value =
+        serde_yaml::from_str(&ud).expect("empty-key user-data must be valid YAML");
+    assert_eq!(parsed["users"][0]["name"].as_str(), Some("u"));
+    assert_eq!(parsed["users"][1]["name"].as_str(), Some("root"));
 }
 
 #[test]
 fn password_hash_quoted_correctly() {
     let keys = vec![];
     let s = Seed {
-        vm_name: "h", login_user: "u", login_shell: "/bin/bash",
+        vm_name: "h",
+        login_user: "u",
+        login_shell: "/bin/bash",
         password_hash: "$6$saltyabc$hashhashhash",
         ssh_keys: &keys,
         grub_timeout: Some(0),
@@ -94,7 +115,10 @@ fn password_hash_quoted_correctly() {
         network: None,
     };
     let ud = user_data(&s);
-    assert!(ud.contains(r#"passwd: "$6$saltyabc$hashhashhash""#), "password hash must be in double quotes to survive YAML");
+    assert!(
+        ud.contains(r#"passwd: "$6$saltyabc$hashhashhash""#),
+        "password hash must be in double quotes to survive YAML"
+    );
 }
 
 #[test]
@@ -102,7 +126,10 @@ fn shell_is_passed_through() {
     let keys = vec![];
     let s = default_seed("h", "u", "/bin/sh", &keys); // Alpine case
     let ud = user_data(&s);
-    assert!(ud.contains("shell: /bin/sh"), "Alpine shell /bin/sh must be in user-data");
+    assert!(
+        ud.contains("shell: /bin/sh"),
+        "Alpine shell /bin/sh must be in user-data"
+    );
 }
 
 #[test]
@@ -110,9 +137,18 @@ fn firstboot_script_contains_grub_and_guest_agent() {
     let keys = vec![];
     let s = default_seed("h", "u", "/bin/bash", &keys);
     let ud = user_data(&s);
-    assert!(ud.contains("/opt/qvm-firstboot.sh"), "firstboot script path must be referenced");
-    assert!(ud.contains("GRUB_TIMEOUT"), "GRUB timeout logic must be embedded");
-    assert!(ud.contains("qemu-guest-agent"), "guest agent enable must be embedded");
+    assert!(
+        ud.contains("/opt/vm-firstboot.sh"),
+        "firstboot script path must be referenced"
+    );
+    assert!(
+        ud.contains("GRUB_TIMEOUT"),
+        "GRUB timeout logic must be embedded"
+    );
+    assert!(
+        ud.contains("qemu-guest-agent"),
+        "guest agent enable must be embedded"
+    );
     // generic detection (no per-distro branches)
     assert!(ud.contains("systemctl"), "systemd branch must be present");
     assert!(ud.contains("rc-update"), "openrc branch must be present");
@@ -122,7 +158,9 @@ fn firstboot_script_contains_grub_and_guest_agent() {
 fn grub_timeout_none_omits_the_block() {
     let keys = vec![];
     let s = Seed {
-        vm_name: "h", login_user: "u", login_shell: "/bin/bash",
+        vm_name: "h",
+        login_user: "u",
+        login_shell: "/bin/bash",
         password_hash: "$6$x$y",
         ssh_keys: &keys,
         grub_timeout: None,
@@ -135,7 +173,32 @@ fn grub_timeout_none_omits_the_block() {
     // When grub_timeout is None we pass an empty string to the script.
     // The script's `if [ -n "$T" ]` guards the whole block, so it's a no-op.
     // We check that the embedded TIMEOUT variable is empty.
-    assert!(ud.contains(r#"T="""#), "with no grub_timeout, T should be empty");
+    assert!(
+        ud.contains(r#"T="""#),
+        "with no grub_timeout, T should be empty"
+    );
+}
+
+#[test]
+fn seed_files_are_written_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let td = tempfile::tempdir().unwrap();
+    let ci = td.path().join("ci");
+    let keys = vec![];
+    let s = default_seed("h", "deployer", "/bin/bash", &keys);
+    s.write_files(&ci).expect("write_files");
+    for name in [".vmuser", "user-data", "meta-data"] {
+        let mode = std::fs::metadata(ci.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{name} must be 0600");
+    }
+    let iso_path = td.path().join("seed.iso");
+    s.build_iso(&ci, &iso_path).expect("build_iso");
+    let mode = std::fs::metadata(&iso_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "seed ISO must be 0600");
 }
 
 #[test]
@@ -158,24 +221,34 @@ fn yaml_indentation_is_consistent_for_user_blocks() {
     let s = default_seed("h", "myuser", "/bin/bash", &keys);
     let ud = user_data(&s);
 
-    let myuser_line = ud.lines().find(|l| l.contains("- name: myuser")).expect("user line");
-    let root_line   = ud.lines().find(|l| l.contains("- name: root")).expect("root line");
+    let myuser_line = ud
+        .lines()
+        .find(|l| l.contains("- name: myuser"))
+        .expect("user line");
+    let root_line = ud
+        .lines()
+        .find(|l| l.contains("- name: root"))
+        .expect("root line");
     let indent_of = |l: &str| l.len() - l.trim_start().len();
-    assert_eq!(indent_of(myuser_line), indent_of(root_line),
-        "user blocks must share indent.\n  {myuser_line}\n  {root_line}");
+    assert_eq!(
+        indent_of(myuser_line),
+        indent_of(root_line),
+        "user blocks must share indent.\n  {myuser_line}\n  {root_line}"
+    );
 }
 
 #[test]
 fn login_user_recovery_via_sidecar() {
-    use qvm::cloudinit::login_user_of;
-    use qvm::config::Config;
     use std::path::PathBuf;
+    use vm::cloudinit::login_user_of;
+    use vm::config::Config;
     let td = tempfile::tempdir().unwrap();
     let cfg = Config {
-        paths: qvm::config::Paths {
-            images:    PathBuf::from(td.path()),
-            vms:       PathBuf::from(td.path()),
+        paths: vm::config::Paths {
+            images: PathBuf::from(td.path()),
+            vms: PathBuf::from(td.path()),
             cloudinit: PathBuf::from(td.path()),
+            run: PathBuf::from(td.path()),
         },
         ..Default::default()
     };
@@ -187,7 +260,7 @@ fn login_user_recovery_via_sidecar() {
 
 // ── MOTD ────────────────────────────────────────────────────────
 
-fn seed_with_motd<'a>(keys: &'a [String], motd: &'a qvm::config::Motd) -> Seed<'a> {
+fn seed_with_motd<'a>(keys: &'a [String], motd: &'a vm::config::Motd) -> Seed<'a> {
     Seed {
         vm_name: "h",
         login_user: "u",
@@ -205,28 +278,39 @@ fn seed_with_motd<'a>(keys: &'a [String], motd: &'a qvm::config::Motd) -> Seed<'
 #[test]
 fn motd_enabled_writes_profile_d_entry() {
     let keys: Vec<String> = vec![];
-    let motd = qvm::config::Motd::default();
+    let motd = vm::config::Motd::default();
     let s = seed_with_motd(&keys, &motd);
     let ud = user_data(&s);
-    assert!(ud.contains("/etc/profile.d/qvm-motd.sh"),
-        "MOTD enabled must add a write_files entry for /etc/profile.d/qvm-motd.sh\n{ud}");
-    assert!(ud.contains("permissions: '0755'"),
-        "MOTD write_files entry must specify mode 0755");
+    assert!(
+        ud.contains("/etc/profile.d/vm-motd.sh"),
+        "MOTD enabled must add a write_files entry for /etc/profile.d/vm-motd.sh\n{ud}"
+    );
+    assert!(
+        ud.contains("permissions: '0755'"),
+        "MOTD write_files entry must specify mode 0755"
+    );
     // Bone of the script must be present after substitution.
-    assert!(ud.contains("LABEL_ESC="), "MOTD body must inline LABEL_ESC line");
-    assert!(ud.contains("OK_ESC="),    "MOTD body must inline OK_ESC line");
+    assert!(
+        ud.contains("LABEL_ESC="),
+        "MOTD body must inline LABEL_ESC line"
+    );
+    assert!(ud.contains("OK_ESC="), "MOTD body must inline OK_ESC line");
 }
 
 #[test]
 fn motd_enabled_silences_distro_defaults_in_firstboot() {
     let keys: Vec<String> = vec![];
-    let motd = qvm::config::Motd::default();
+    let motd = vm::config::Motd::default();
     let s = seed_with_motd(&keys, &motd);
     let ud = user_data(&s);
-    assert!(ud.contains("chmod -x /etc/update-motd.d"),
-        "firstboot must disable update-motd.d when MOTD enabled");
-    assert!(ud.contains(": > /etc/motd"),
-        "firstboot must truncate /etc/motd when MOTD enabled");
+    assert!(
+        ud.contains("chmod -x /etc/update-motd.d"),
+        "firstboot must disable update-motd.d when MOTD enabled"
+    );
+    assert!(
+        ud.contains(": > /etc/motd"),
+        "firstboot must truncate /etc/motd when MOTD enabled"
+    );
 }
 
 #[test]
@@ -234,10 +318,14 @@ fn motd_disabled_omits_everything() {
     let keys: Vec<String> = vec![];
     let s = default_seed("h", "u", "/bin/bash", &keys); // motd = None
     let ud = user_data(&s);
-    assert!(!ud.contains("/etc/profile.d/qvm-motd.sh"),
-        "MOTD disabled must NOT mention the qvm-motd.sh path");
-    assert!(!ud.contains("chmod -x /etc/update-motd.d"),
-        "MOTD disabled must NOT touch update-motd.d");
+    assert!(
+        !ud.contains("/etc/profile.d/vm-motd.sh"),
+        "MOTD disabled must NOT mention the vm-motd.sh path"
+    );
+    assert!(
+        !ud.contains("chmod -x /etc/update-motd.d"),
+        "MOTD disabled must NOT touch update-motd.d"
+    );
 }
 
 #[test]
@@ -245,27 +333,38 @@ fn motd_script_template_is_pure_posix_sh() {
     // The on-disk template (before substitution) must be POSIX-only.
     // No bash-isms that would crash under /bin/sh on Alpine etc.
     let tpl = include_str!("../src/motd.sh");
-    assert!(tpl.starts_with("#!/bin/sh"), "MOTD template must use /bin/sh");
+    assert!(
+        tpl.starts_with("#!/bin/sh"),
+        "MOTD template must use /bin/sh"
+    );
     assert!(!tpl.contains("<<<"), "no bash here-strings");
-    assert!(!tpl.contains("[["),  "no bash [[ ]] tests");
-    assert!(!tpl.contains("${BASH"), "no bash-only ${{BASH...}} expansions");
+    assert!(!tpl.contains("[["), "no bash [[ ]] tests");
+    assert!(
+        !tpl.contains("${BASH"),
+        "no bash-only ${{BASH...}} expansions"
+    );
 }
 
 #[test]
 fn motd_color_mode_propagates_to_script() {
     let keys: Vec<String> = vec![];
-    let motd = qvm::config::Motd { color: "never".into(), ..Default::default() };
+    let motd = vm::config::Motd {
+        color: "never".into(),
+        ..Default::default()
+    };
     let s = seed_with_motd(&keys, &motd);
     let ud = user_data(&s);
-    assert!(ud.contains("COLOR_MODE_DEFAULT=\"never\""),
-        "motd.color = \"never\" must appear as COLOR_MODE_DEFAULT in the script");
+    assert!(
+        ud.contains("COLOR_MODE_DEFAULT=\"never\""),
+        "motd.color = \"never\" must appear as COLOR_MODE_DEFAULT in the script"
+    );
 }
 
 #[test]
 fn motd_custom_palette_round_trips() {
     let keys: Vec<String> = vec![];
-    let motd = qvm::config::Motd {
-        colors: qvm::config::MotdColors {
+    let motd = vm::config::Motd {
+        colors: vm::config::MotdColors {
             ok: "[0;34m".into(), // blue instead of green
             ..Default::default()
         },
@@ -273,11 +372,15 @@ fn motd_custom_palette_round_trips() {
     };
     let s = seed_with_motd(&keys, &motd);
     let ud = user_data(&s);
-    assert!(ud.contains("OK_ESC='[0;34m'"),
-        "custom palette `ok` must land verbatim in the rendered script");
+    assert!(
+        ud.contains("OK_ESC='[0;34m'"),
+        "custom palette `ok` must land verbatim in the rendered script"
+    );
     // The defaults stay for the unset ones.
-    assert!(ud.contains("LABEL_ESC='[0;36m'"),
-        "untouched palette fields must keep the defaults");
+    assert!(
+        ud.contains("LABEL_ESC='[0;36m'"),
+        "untouched palette fields must keep the defaults"
+    );
 }
 
 // ── NTP / package upgrade / swap / network-config ──────────────
@@ -288,24 +391,27 @@ fn ntp_module_is_always_emitted() {
     let s = default_seed("h", "u", "/bin/bash", &keys);
     let ud = user_data(&s);
     assert!(ud.contains("ntp:"), "ntp: directive missing from user-data");
-    assert!(ud.contains("enabled: true"),
-        "ntp.enabled: true missing");
-    assert!(ud.contains("pool.ntp.org"),
-        "expected pool.ntp.org server entry");
+    assert!(ud.contains("enabled: true"), "ntp.enabled: true missing");
+    assert!(
+        ud.contains("pool.ntp.org"),
+        "expected pool.ntp.org server entry"
+    );
 }
 
 #[test]
 fn package_update_always_on() {
     // Without this, `packages: [qemu-guest-agent]` randomly fails on
     // Debian/Ubuntu base images that ship with a stale apt cache —
-    // and a missing agent kills `qvm ip` (it queries via the agent).
+    // and a missing agent kills `vm ip` (it queries via the agent).
     // Verified the regression on aether (1-in-2 boots failed); always-
     // on apt update fixes it. ~10–20 sec extra on first boot.
     let keys: Vec<String> = vec![];
     let s = default_seed("h", "u", "/bin/bash", &keys);
     let ud = user_data(&s);
-    assert!(ud.contains("package_update: true"),
-        "package_update must always be emitted");
+    assert!(
+        ud.contains("package_update: true"),
+        "package_update must always be emitted"
+    );
 }
 
 #[test]
@@ -313,8 +419,10 @@ fn package_upgrade_off_by_default() {
     let keys: Vec<String> = vec![];
     let s = default_seed("h", "u", "/bin/bash", &keys);
     let ud = user_data(&s);
-    assert!(!ud.contains("package_upgrade: true"),
-        "package_upgrade leaked into user-data with upgrade=false");
+    assert!(
+        !ud.contains("package_upgrade: true"),
+        "package_upgrade leaked into user-data with upgrade=false"
+    );
 }
 
 #[test]
@@ -323,8 +431,10 @@ fn package_upgrade_flag_emits_directive() {
     let mut s = default_seed("h", "u", "/bin/bash", &keys);
     s.upgrade = true;
     let ud = user_data(&s);
-    assert!(ud.contains("package_upgrade: true"),
-        "package_upgrade directive missing");
+    assert!(
+        ud.contains("package_upgrade: true"),
+        "package_upgrade directive missing"
+    );
 }
 
 #[test]
@@ -333,12 +443,18 @@ fn swap_block_present_when_swap_mb_set() {
     let mut s = default_seed("h", "u", "/bin/bash", &keys);
     s.swap_mb = Some(2048);
     let ud = user_data(&s);
-    assert!(ud.contains("SWAP_MB=\"2048\""),
-        "firstboot swap block missing SWAP_MB=2048: {ud}");
-    assert!(ud.contains("/swapfile"),
-        "firstboot swap block missing /swapfile reference");
-    assert!(ud.contains("mkswap /swapfile"),
-        "firstboot swap block missing mkswap call");
+    assert!(
+        ud.contains("SWAP_MB=\"2048\""),
+        "firstboot swap block missing SWAP_MB=2048: {ud}"
+    );
+    assert!(
+        ud.contains("/swapfile"),
+        "firstboot swap block missing /swapfile reference"
+    );
+    assert!(
+        ud.contains("mkswap /swapfile"),
+        "firstboot swap block missing mkswap call"
+    );
 }
 
 #[test]
@@ -346,8 +462,10 @@ fn swap_block_absent_when_none() {
     let keys: Vec<String> = vec![];
     let s = default_seed("h", "u", "/bin/bash", &keys);
     let ud = user_data(&s);
-    assert!(!ud.contains("/swapfile"),
-        "/swapfile must not be in user-data when swap_mb is None");
+    assert!(
+        !ud.contains("/swapfile"),
+        "/swapfile must not be in user-data when swap_mb is None"
+    );
 }
 
 #[test]
@@ -355,10 +473,10 @@ fn network_config_static_renders_addresses_gateway_dns() {
     let keys: Vec<String> = vec![];
     let dns = vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()];
     let mut s = default_seed("h", "u", "/bin/bash", &keys);
-    let net = qvm::cloudinit::NetworkCfg {
+    let net = vm::cloudinit::NetworkCfg {
         ip_cidr: "10.1.1.50/24",
         gateway: "10.1.1.1",
-        dns:     &dns,
+        dns: &dns,
     };
     s.network = Some(net);
 
@@ -368,15 +486,20 @@ fn network_config_static_renders_addresses_gateway_dns() {
 
     let netcfg = std::fs::read_to_string(ci.join("network-config"))
         .expect("network-config file must be written when Seed.network is Some");
-    assert!(netcfg.contains("version: 2"),       "missing version: 2");
-    assert!(netcfg.contains("dhcp4: false"),     "missing dhcp4: false");
-    assert!(netcfg.contains("10.1.1.50/24"),     "missing static address");
-    assert!(netcfg.contains("to: default"),      "expected routes: form (not deprecated gateway4)");
-    assert!(netcfg.contains("via: 10.1.1.1"),    "missing gateway via");
-    assert!(netcfg.contains("\"1.1.1.1\""),      "missing first DNS");
-    assert!(netcfg.contains("\"8.8.8.8\""),      "missing second DNS");
-    assert!(!netcfg.contains("gateway4"),
-        "must not use the deprecated `gateway4:` form: {netcfg}");
+    assert!(netcfg.contains("version: 2"), "missing version: 2");
+    assert!(netcfg.contains("dhcp4: false"), "missing dhcp4: false");
+    assert!(netcfg.contains("10.1.1.50/24"), "missing static address");
+    assert!(
+        netcfg.contains("to: default"),
+        "expected routes: form (not deprecated gateway4)"
+    );
+    assert!(netcfg.contains("via: 10.1.1.1"), "missing gateway via");
+    assert!(netcfg.contains("\"1.1.1.1\""), "missing first DNS");
+    assert!(netcfg.contains("\"8.8.8.8\""), "missing second DNS");
+    assert!(
+        !netcfg.contains("gateway4"),
+        "must not use the deprecated `gateway4:` form: {netcfg}"
+    );
 }
 
 #[test]
@@ -386,10 +509,14 @@ fn network_config_absent_for_pure_dhcp() {
     let td = tempfile::tempdir().unwrap();
     let ci = td.path().join("ci");
     s.write_files(&ci).expect("write_files should succeed");
-    assert!(!ci.join("network-config").exists(),
-        "no `--ip` ⇒ no network-config file (preserves DHCP behaviour)");
+    assert!(
+        !ci.join("network-config").exists(),
+        "no `--ip` ⇒ no network-config file (preserves DHCP behaviour)"
+    );
 }
 
 // Sanity-keep so we don't accidentally remove the Path import.
 #[test]
-fn ensure_path_compiles() { let _: &Path = std::path::Path::new("/"); }
+fn ensure_path_compiles() {
+    let _: &Path = std::path::Path::new("/");
+}

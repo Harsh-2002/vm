@@ -1,66 +1,56 @@
 use crate::cmd::run;
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::libvirt;
+use crate::qemu::Vm;
 use crate::util::prompt_bool;
-use std::io::{self, Write};
-use std::thread::sleep;
 use std::time::Duration;
 
-pub fn set_cpu(name: &str, n: u32) -> Result<()> {
-    libvirt::require_defined(name)?;
-    if n == 0 { return Err(Error::User("CPUs must be > 0".into())); }
-    let ns = n.to_string();
-    run("virsh", ["setvcpus", name, &ns, "--config", "--maximum"])?;
-    run("virsh", ["setvcpus", name, &ns, "--config"])?;
-    println!("CPUs for '{name}' set to {n}. Reboot to apply.");
+pub fn set_cpu(cfg: &Config, name: &str, n: u32) -> Result<()> {
+    if n == 0 {
+        return Err(Error::User("CPUs must be > 0".into()));
+    }
+    let vm = Vm::new(cfg);
+    vm.update_config(name, |vm| vm.cpus = n)?;
+    println!("CPUs for '{name}' set to {n}. Stop and start the VM to apply.");
     Ok(())
 }
 
-pub fn set_ram(name: &str, gb: u32) -> Result<()> {
-    libvirt::require_defined(name)?;
-    if gb == 0 { return Err(Error::User("memory (GB) must be > 0".into())); }
-    let mb = (gb as u64) * 1024;
-    let s = format!("{mb}M");
-    run("virsh", ["setmaxmem", name, &s, "--config"])?;
-    run("virsh", ["setmem",    name, &s, "--config"])?;
-    println!("RAM for '{name}' set to {gb}G. Reboot to apply.");
+pub fn set_ram(cfg: &Config, name: &str, gb: u32) -> Result<()> {
+    if gb == 0 {
+        return Err(Error::User("memory (GB) must be > 0".into()));
+    }
+    let vm = Vm::new(cfg);
+    vm.update_config(name, |vm| vm.memory_gb = gb)?;
+    println!("RAM for '{name}' set to {gb}G. Stop and start the VM to apply.");
     Ok(())
 }
 
 pub fn resize_disk(cfg: &Config, name: &str, size: &str) -> Result<()> {
-    libvirt::require_defined(name)?;
-    crate::cmd::require("qemu-img")?;
-
-    let disk = cfg.vm_disk(name);
+    let vm = Vm::new(cfg);
+    vm.require_defined(name)?;
+    let _lock = vm.lock_operation(name, "resize")?;
+    let disk = vm.paths(name).disk;
     if !disk.exists() {
-        return Err(Error::User(format!("disk file not found: {}", disk.display())));
+        return Err(Error::User(format!(
+            "disk file not found: {}",
+            disk.display()
+        )));
     }
 
-    if libvirt::is_running(name) {
+    if vm.is_running(name) {
         if !prompt_bool("VM must be off first. Shut down now?", false) {
             return Err(Error::User("aborted.".into()));
         }
-        let _ = libvirt::shutdown(name);
-        print!("Waiting for shutdown");
-        io::stdout().flush().ok();
-        let mut waited = 0;
-        while libvirt::is_running(name) {
-            print!(".");
-            io::stdout().flush().ok();
-            sleep(Duration::from_secs(2));
-            waited += 2;
-            if waited >= 120 {
-                println!();
-                return Err(Error::User(format!(
-                    "'{name}' did not shut down within 120s. Try: qvm kill {name}"
-                )));
-            }
-        }
-        println!(" done.");
+        vm.stop_and_wait(name, Duration::from_secs(120))?;
     }
+    vm.recover_overlay(name)?;
 
-    run("qemu-img", ["resize", disk.to_str().unwrap(), size])?;
+    let img = vm.qemu_img_bin();
+    run(&img, ["resize", disk.to_str().unwrap_or_default(), size])?;
+    // Keep metadata's disk_gb in sync for future clone/export.
+    if let Some(gb) = vm.disk_virtual_size_gb(&disk) {
+        let _ = vm.update_config(name, |vm| vm.disk_gb = gb);
+    }
     println!("Disk resized. cloud-init grows the root partition on next boot.");
     Ok(())
 }

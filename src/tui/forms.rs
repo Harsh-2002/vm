@@ -10,7 +10,7 @@
 
 #[derive(Debug, Clone, Default)]
 pub struct TextInput {
-    pub value:  String,
+    pub value: String,
     pub cursor: usize,
 }
 
@@ -74,16 +74,30 @@ impl TextInput {
         self.value.replace_range(byte..next_byte, "");
     }
 
-    pub fn left(&mut self)  { if self.cursor > 0 { self.cursor -= 1; } }
+    pub fn left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
     pub fn right(&mut self) {
         let len = self.value.chars().count();
-        if self.cursor < len { self.cursor += 1; }
+        if self.cursor < len {
+            self.cursor += 1;
+        }
     }
-    pub fn home(&mut self)  { self.cursor = 0; }
-    pub fn end(&mut self)   { self.cursor = self.value.chars().count(); }
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+    pub fn end(&mut self) {
+        self.cursor = self.value.chars().count();
+    }
 
-    pub fn as_str(&self) -> &str { &self.value }
-    pub fn is_empty(&self) -> bool { self.value.trim().is_empty() }
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+    pub fn is_empty(&self) -> bool {
+        self.value.trim().is_empty()
+    }
 
     pub fn clear(&mut self) {
         self.value.clear();
@@ -100,10 +114,16 @@ impl TextInput {
     pub fn visible(&self, width: usize) -> (String, usize) {
         let chars: Vec<char> = self.value.chars().collect();
         let len = chars.len();
-        if width == 0 { return (String::new(), 0); }
+        if width == 0 {
+            return (String::new(), 0);
+        }
         let cursor = self.cursor.min(len);
-        let start = if cursor >= width { cursor + 1 - width } else { 0 };
-        let end   = (start + width).min(len);
+        let start = if cursor >= width {
+            cursor + 1 - width
+        } else {
+            0
+        };
+        let end = (start + width).min(len);
         let slice: String = chars[start..end].iter().collect();
         (slice, cursor - start)
     }

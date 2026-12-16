@@ -1,49 +1,95 @@
+use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::libvirt;
+use crate::qemu::Vm;
 
 #[derive(Debug, Clone, Copy)]
-pub enum Verb { Start, Stop, Restart, Kill }
+pub enum Verb {
+    Start,
+    Stop,
+    Restart,
+    Kill,
+}
+
 impl Verb {
     fn label(self) -> &'static str {
-        match self { Verb::Start => "start", Verb::Stop => "stop",
-                     Verb::Restart => "restart", Verb::Kill => "kill" }
-    }
-    fn action(self) -> fn(&str) -> Result<()> {
         match self {
-            Verb::Start   => libvirt::start,
-            Verb::Stop    => libvirt::shutdown,
-            Verb::Restart => libvirt::reboot,
-            Verb::Kill    => libvirt::destroy,
+            Verb::Start => "start",
+            Verb::Stop => "stop",
+            Verb::Restart => "restart",
+            Verb::Kill => "kill",
         }
     }
 }
 
-pub fn start(name: &str)   -> Result<()> { single(Verb::Start,   name) }
-pub fn stop(name: &str)    -> Result<()> { single(Verb::Stop,    name) }
-pub fn restart(name: &str) -> Result<()> { single(Verb::Restart, name) }
-pub fn kill(name: &str)    -> Result<()> { single(Verb::Kill,    name) }
-
-fn single(v: Verb, name: &str) -> Result<()> {
-    libvirt::require_defined(name)?;
-    v.action()(name)
+pub fn start(cfg: &Config, name: &str) -> Result<()> {
+    Vm::new(cfg).start(name)
 }
 
-/// Batch dispatch for `qvm start a b c`. Prints `✓ name` / `✗ name (err)`
-/// per row, returns Err if any failed (caller maps to exit code 1).
-/// Never short-circuits — every name gets a try.
-pub fn batch(v: Verb, names: &[String], all: bool) -> Result<()> {
+pub fn stop(cfg: &Config, name: &str) -> Result<()> {
+    let vm = Vm::new(cfg);
+    vm.require_defined(name)?;
+    vm.shutdown(name)
+}
+
+pub fn restart(cfg: &Config, name: &str) -> Result<()> {
+    let vm = Vm::new(cfg);
+    vm.require_defined(name)?;
+    vm.reboot(name)
+}
+
+pub fn kill(cfg: &Config, name: &str) -> Result<()> {
+    let vm = Vm::new(cfg);
+    vm.require_defined(name)?;
+    vm.destroy(name)
+}
+
+fn single(cfg: &Config, v: Verb, name: &str, wait: bool) -> Result<()> {
+    let vm = Vm::new(cfg);
+    vm.require_defined(name)?;
+    match v {
+        Verb::Start => vm.start(name),
+        Verb::Stop => {
+            if wait {
+                vm.stop_and_wait(name, std::time::Duration::from_secs(60))
+            } else {
+                vm.shutdown(name)
+            }
+        }
+        Verb::Restart => vm.reboot(name),
+        Verb::Kill => vm.destroy(name),
+    }
+}
+
+/// Batch dispatch for `vm start a b c`. Prints `✓ name` / `✗ name (err)`
+/// per row, returns Err if any failed. Never short-circuits.
+pub fn batch(cfg: &Config, v: Verb, names: &[String], all: bool, wait: bool) -> Result<()> {
     use crate::style as s;
+    if !all && names.is_empty() {
+        return Err(Error::User(format!(
+            "specify one or more VM names, or --all (e.g. `vm {} web01` or `vm {} --all`)",
+            v.label(),
+            v.label()
+        )));
+    }
+    if all && !names.is_empty() {
+        return Err(Error::User(
+            "use either explicit VM names or --all, not both".into(),
+        ));
+    }
+    let vm = Vm::new(cfg);
     let targets: Vec<String> = if all {
-        // For start --all we operate on every defined VM; for stop/kill
-        // it's the *running* set (no-op on already-stopped VMs).
-        let doms = libvirt::domains()?;
+        let doms = vm.domains()?;
         match v {
-            Verb::Start => doms.into_iter()
-                .filter(|d| d.state != "running")
-                .map(|d| d.name).collect(),
-            _           => doms.into_iter()
-                .filter(|d| d.state == "running")
-                .map(|d| d.name).collect(),
+            Verb::Start => doms
+                .into_iter()
+                .filter(|d| d.state == "shut off")
+                .map(|d| d.name)
+                .collect(),
+            _ => doms
+                .into_iter()
+                .filter(|d| d.state != "shut off")
+                .map(|d| d.name)
+                .collect(),
         }
     } else {
         names.to_vec()
@@ -56,9 +102,9 @@ pub fn batch(v: Verb, names: &[String], all: bool) -> Result<()> {
 
     let mut failed: Vec<String> = Vec::new();
     for name in &targets {
-        match single(v, name) {
-            Ok(())  => println!("  {} {}", s::ok("✓"), name),
-            Err(e)  => {
+        match single(cfg, v, name, wait) {
+            Ok(()) => println!("  {} {}", s::ok("✓"), name),
+            Err(e) => {
                 println!("  {} {}  {}", s::err("✗"), name, s::dim(format!("({e})")));
                 failed.push(name.clone());
             }
@@ -69,7 +115,10 @@ pub fn batch(v: Verb, names: &[String], all: bool) -> Result<()> {
     } else {
         Err(Error::User(format!(
             "{} of {} {} operation(s) failed: {}",
-            failed.len(), targets.len(), v.label(), failed.join(", ")
+            failed.len(),
+            targets.len(),
+            v.label(),
+            failed.join(", ")
         )))
     }
 }

@@ -8,34 +8,34 @@
 //! All cross-distro behaviour is in a small first-boot script that
 //! feature-detects systemctl vs rc-update etc. - NO per-distro branching here.
 
-use crate::cmd::{require, run};
 use crate::config::{Config, Motd};
 use crate::error::Result;
+use crate::util;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub struct Seed<'a> {
-    pub vm_name:      &'a str,
-    pub login_user:   &'a str,
-    pub login_shell:  &'a str,
-    pub password_hash:&'a str,
-    pub ssh_keys:     &'a [String],
+    pub vm_name: &'a str,
+    pub login_user: &'a str,
+    pub login_shell: &'a str,
+    pub password_hash: &'a str,
+    pub ssh_keys: &'a [String],
     pub grub_timeout: Option<u32>,
-    /// When `Some`, qvm installs `/etc/profile.d/qvm-motd.sh` and the
+    /// When `Some`, vm installs `/etc/profile.d/vm-motd.sh` and the
     /// firstboot script silences the distro default banners. `None`
     /// keeps the distro's stock MOTD untouched.
-    pub motd:         Option<&'a Motd>,
+    pub motd: Option<&'a Motd>,
     /// Run `package_update` + `package_upgrade` on first boot. Adds
     /// 1–5 min to first boot; off by default.
-    pub upgrade:      bool,
+    pub upgrade: bool,
     /// When set, the firstboot script creates a persistent /swapfile
     /// of this size in megabytes and adds it to /etc/fstab.
-    pub swap_mb:      Option<u64>,
-    /// When `Some`, qvm writes a NoCloud `network-config` v2 file
+    pub swap_mb: Option<u64>,
+    /// When `Some`, vm writes a NoCloud `network-config` v2 file
     /// alongside user-data/meta-data. Cloud-init translates it into
     /// the distro-native networking file on first boot. `None` →
     /// DHCP (today's behaviour).
-    pub network:      Option<NetworkCfg<'a>>,
+    pub network: Option<NetworkCfg<'a>>,
 }
 
 /// Static-IP configuration baked into the seed. We only emit a
@@ -51,7 +51,7 @@ pub struct NetworkCfg<'a> {
     /// public default if the operator's config has none set —
     /// `cloudinit::motd` must never emit an empty nameservers list,
     /// which would leave the VM without DNS at first boot.
-    pub dns:     &'a [String],
+    pub dns: &'a [String],
 }
 
 impl<'a> Seed<'a> {
@@ -59,33 +59,44 @@ impl<'a> Seed<'a> {
     /// Does not require genisoimage; usable in tests and as a recovery point
     /// if the ISO step later fails.
     pub fn write_files(&self, ci_dir: &Path) -> Result<()> {
-        fs::create_dir_all(ci_dir)?;
-        fs::write(ci_dir.join(".vmuser"), format!("{}\n", self.login_user))?;
-        fs::write(ci_dir.join("user-data"), self.user_data())?;
-        fs::write(ci_dir.join("meta-data"), format!(
-            "instance-id: {0}\nlocal-hostname: {0}\n", self.vm_name
-        ))?;
+        util::ensure_private_dir(ci_dir)?;
+        util::write_private_file(
+            &ci_dir.join(".vmuser"),
+            format!("{}\n", self.login_user).as_bytes(),
+        )?;
+        util::write_private_file(&ci_dir.join("user-data"), self.user_data().as_bytes())?;
+        util::write_private_file(
+            &ci_dir.join("meta-data"),
+            format!("instance-id: '{0}'\nlocal-hostname: '{0}'\n", self.vm_name).as_bytes(),
+        )?;
         if let Some(net) = &self.network {
-            fs::write(ci_dir.join("network-config"), render_network_config(net))?;
+            util::write_private_file(
+                &ci_dir.join("network-config"),
+                render_network_config(net).as_bytes(),
+            )?;
+        } else {
+            let _ = fs::remove_file(ci_dir.join("network-config"));
         }
         Ok(())
     }
 
-    /// Build the seed ISO from files already in `ci_dir`. Requires genisoimage.
+    /// Build the NoCloud seed ISO in-process (no genisoimage).
     pub fn build_iso(&self, ci_dir: &Path, iso_path: &Path) -> Result<()> {
-        require("genisoimage")?;
-        let mut args: Vec<String> = vec![
-            "-quiet".into(), "-output".into(), iso_path.to_str().unwrap().into(),
-            "-volid".into(), "cidata".into(), "-joliet".into(), "-rock".into(),
-            ci_dir.join("user-data").to_str().unwrap().into(),
-            ci_dir.join("meta-data").to_str().unwrap().into(),
+        let user_data = fs::read(ci_dir.join("user-data"))?;
+        let meta_data = fs::read(ci_dir.join("meta-data"))?;
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("user-data", user_data.as_slice()),
+            ("meta-data", meta_data.as_slice()),
         ];
-        // When static networking is set, include the v2 network-config
-        // as the third payload file in the cidata volume.
-        if self.network.is_some() {
-            args.push(ci_dir.join("network-config").to_str().unwrap().into());
+        let network_data = fs::read(ci_dir.join("network-config")).ok();
+        if let Some(net) = &network_data {
+            files.push(("network-config", net.as_slice()));
         }
-        run("genisoimage", args.iter().map(|s| s.as_str()))?;
+        let image = crate::qemu::iso9660::build_iso(&files)?;
+        if let Some(parent) = iso_path.parent() {
+            util::ensure_private_dir(parent)?;
+        }
+        util::write_private_file(iso_path, &image)?;
         Ok(())
     }
 
@@ -112,7 +123,7 @@ impl<'a> Seed<'a> {
             let body = motd_script(m);
             let body_indented = indent_six(&body);
             format!(
-"  - path: /etc/profile.d/qvm-motd.sh
+                "  - path: /etc/profile.d/vm-motd.sh
     permissions: '0755'
     content: |
 {body}\n",
@@ -126,7 +137,7 @@ impl<'a> Seed<'a> {
         // runs `apt-cache pkgnames` against a potentially stale apt
         // cache, and `packages: [qemu-guest-agent]` silently fails on
         // some boots. Costs ~10–20 sec but makes the qemu-guest-agent
-        // install (and therefore `qvm ip`) reliable. Verified on
+        // install (and therefore `vm ip`) reliable. Verified on
         // aether: same image, same seed, install failed roughly 1-in-2
         // without this.
         //
@@ -139,8 +150,8 @@ impl<'a> Seed<'a> {
         };
 
         format!(
-"#cloud-config
-hostname: {name}
+            "#cloud-config
+hostname: '{name}'
 manage_etc_hosts: true
 ssh_pwauth: true
 package_update: true
@@ -163,18 +174,22 @@ users:
 {keys}  - name: root
     ssh_authorized_keys:
 {keys}write_files:
-  - path: /opt/qvm-firstboot.sh
+  - path: /opt/vm-firstboot.sh
     permissions: '0755'
     content: |
 {firstboot}
 {motd_entry}runcmd:
-  - /opt/qvm-firstboot.sh
+  - /opt/vm-firstboot.sh
 ",
             name = self.vm_name,
             user = self.login_user,
             shell = self.login_shell,
             pw = self.password_hash,
-            keys = if keys_yaml.is_empty() { "      []\n".to_string() } else { keys_yaml },
+            keys = if keys_yaml.is_empty() {
+                "      []\n".to_string()
+            } else {
+                keys_yaml
+            },
             firstboot = firstboot_indented,
             motd_entry = motd_entry,
             upgrade_line = upgrade_line,
@@ -186,12 +201,14 @@ users:
 /// syntax (`routes:` form, not the deprecated `gateway4:`). Cloud-
 /// init translates this into the distro-native file on first boot.
 fn render_network_config(n: &NetworkCfg) -> String {
-    let dns_list: String = n.dns.iter()
+    let dns_list: String = n
+        .dns
+        .iter()
         .map(|s| format!("\"{s}\""))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-"# Generated by qvm — cloud-init translates this into the distro-native
+        "# Generated by vm — cloud-init translates this into the distro-native
 # network config (netplan on Ubuntu, /etc/network/interfaces on Debian/
 # Alpine, NetworkManager keyfile on Fedora/Rocky/Alma/openSUSE, etc.).
 version: 2
@@ -215,7 +232,10 @@ ethernets:
 /// Indent every line by 6 spaces — matches the YAML block-scalar
 /// indentation `user_data()` uses for embedded shell scripts.
 fn indent_six(s: &str) -> String {
-    s.lines().map(|l| format!("      {l}")).collect::<Vec<_>>().join("\n")
+    s.lines()
+        .map(|l| format!("      {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Generic first-boot script. Feature-detects rather than per-distro branches.
@@ -227,7 +247,7 @@ fn firstboot_script(
     let t = grub_timeout.map(|n| n.to_string()).unwrap_or_default();
     let motd_block = if silence_default_motd {
         r#"
-# --- silence default MOTD spam so /etc/profile.d/qvm-motd.sh stands alone ---
+# --- silence default MOTD spam so /etc/profile.d/vm-motd.sh stands alone ---
 if [ -d /etc/update-motd.d ]; then
     chmod -x /etc/update-motd.d/* 2>/dev/null || true
 fi
@@ -238,8 +258,9 @@ fi
         ""
     };
     let swap_block = match swap_mb {
-        Some(n) if n > 0 => format!(r#"
-# --- persistent swap (created by qvm at first boot) ---
+        Some(n) if n > 0 => format!(
+            r#"
+# --- persistent swap (created by vm at first boot) ---
 SWAP_MB="{n}"
 if [ ! -e /swapfile ]; then
     dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB" status=none 2>/dev/null || true
@@ -251,11 +272,13 @@ if [ ! -e /swapfile ]; then
             || echo '/swapfile none swap sw 0 0' >> /etc/fstab
     fi
 fi
-"#),
+"#
+        ),
         _ => String::new(),
     };
-    format!(r#"#!/bin/sh
-# Generated by qvm - runs once on first boot.
+    format!(
+        r#"#!/bin/sh
+# Generated by vm - runs once on first boot.
 
 # --- GRUB timeout (best-effort across distros) ---
 T="{t}"
@@ -280,10 +303,11 @@ elif command -v rc-update >/dev/null 2>&1; then
     rc-update add qemu-guest-agent default || true
     rc-service qemu-guest-agent start || true
 fi
-{swap_block}{motd_block}"#)
+{swap_block}{motd_block}"#
+    )
 }
 
-/// Embedded template for `/etc/profile.d/qvm-motd.sh`. Lives in its own
+/// Embedded template for `/etc/profile.d/vm-motd.sh`. Lives in its own
 /// file so it can be syntax-checked + container-tested standalone.
 const MOTD_SCRIPT_TEMPLATE: &str = include_str!("motd.sh");
 
@@ -295,13 +319,16 @@ fn motd_script(m: &Motd) -> String {
     // Each substitution targets the canonical line shipped in motd.sh.
     s = s.replace(
         "COLOR_MODE_DEFAULT=\"auto\"",
-        &format!("COLOR_MODE_DEFAULT=\"{}\"", shell_single_quote_safe(&m.color)),
+        &format!(
+            "COLOR_MODE_DEFAULT=\"{}\"",
+            shell_single_quote_safe(&m.color)
+        ),
     );
     s = replace_esc_assign(&s, "LABEL_ESC", &m.colors.label);
-    s = replace_esc_assign(&s, "BOLD_ESC",  &m.colors.bold);
-    s = replace_esc_assign(&s, "OK_ESC",    &m.colors.ok);
-    s = replace_esc_assign(&s, "WARN_ESC",  &m.colors.warn);
-    s = replace_esc_assign(&s, "CRIT_ESC",  &m.colors.crit);
+    s = replace_esc_assign(&s, "BOLD_ESC", &m.colors.bold);
+    s = replace_esc_assign(&s, "OK_ESC", &m.colors.ok);
+    s = replace_esc_assign(&s, "WARN_ESC", &m.colors.warn);
+    s = replace_esc_assign(&s, "CRIT_ESC", &m.colors.crit);
     s
 }
 
@@ -341,13 +368,19 @@ fn replace_esc_assign(s: &str, name: &str, value: &str) -> String {
 /// single quotes in shell. The escape sequences we expect (`[0;36m`)
 /// don't contain `'`, but a hostile config shouldn't crash the cloud-
 /// init pipeline — escape any literal single-quote with `'\''`.
-fn shell_single_quote_safe(s: &str) -> String { s.replace('\'', "'\\''") }
+fn shell_single_quote_safe(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
 
 /// Read back the persisted login user for a VM (None if missing/unreadable).
 pub fn login_user_of(cfg: &Config, vm: &str) -> Option<String> {
     let p = cfg.paths.cloudinit.join(vm).join(".vmuser");
     fs::read_to_string(p).ok().and_then(|s| {
         let line = s.lines().next()?.trim().to_string();
-        if line.is_empty() { None } else { Some(line) }
+        if line.is_empty() {
+            None
+        } else {
+            Some(line)
+        }
     })
 }

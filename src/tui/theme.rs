@@ -13,100 +13,122 @@ use ratatui::text::Span;
 
 #[derive(Debug, Clone)]
 pub struct Theme {
-    pub surface:      Color,
-    pub border:       Color,
+    pub surface: Color,
+    pub border: Color,
     pub border_focus: Color,
-    pub text:         Color,
-    pub text_dim:     Color,
-    pub text_faint:   Color,
-    pub accent:       Color,
-    pub ok:           Color,
-    pub warn:         Color,
-    pub err:          Color,
-    pub overlay:      Color,
+    pub text: Color,
+    pub text_dim: Color,
+    pub text_faint: Color,
+    pub accent: Color,
+    pub ok: Color,
+    pub warn: Color,
+    pub err: Color,
+    pub overlay: Color,
 }
 
 impl Default for Theme {
-    fn default() -> Self { Self::mocha() }
+    fn default() -> Self {
+        Self::mocha()
+    }
 }
 
 impl Theme {
-    /// Catppuccin Mocha (dark) — the original qvm theme.
+    /// Catppuccin Mocha (dark) — the original vm theme.
     pub fn mocha() -> Self {
         // Catppuccin Mocha — https://github.com/catppuccin/catppuccin
         Self {
-            surface:      Color::Rgb(0x31, 0x32, 0x44), // surface0
-            border:       Color::Rgb(0x45, 0x47, 0x5a), // surface1
+            surface: Color::Rgb(0x31, 0x32, 0x44),      // surface0
+            border: Color::Rgb(0x45, 0x47, 0x5a),       // surface1
             border_focus: Color::Rgb(0xcb, 0xa6, 0xf7), // mauve
-            text:         Color::Rgb(0xcd, 0xd6, 0xf4), // text
-            text_dim:     Color::Rgb(0xa6, 0xad, 0xc8), // subtext0
-            text_faint:   Color::Rgb(0x6c, 0x70, 0x86), // overlay0
-            accent:       Color::Rgb(0xcb, 0xa6, 0xf7), // mauve
-            ok:           Color::Rgb(0xa6, 0xe3, 0xa1), // green
-            warn:         Color::Rgb(0xf9, 0xe2, 0xaf), // yellow
-            err:          Color::Rgb(0xf3, 0x8b, 0xa8), // red
-            overlay:      Color::Rgb(0x18, 0x18, 0x25), // mantle
+            text: Color::Rgb(0xcd, 0xd6, 0xf4),         // text
+            text_dim: Color::Rgb(0xa6, 0xad, 0xc8),     // subtext0
+            text_faint: Color::Rgb(0x6c, 0x70, 0x86),   // overlay0
+            accent: Color::Rgb(0xcb, 0xa6, 0xf7),       // mauve
+            ok: Color::Rgb(0xa6, 0xe3, 0xa1),           // green
+            warn: Color::Rgb(0xf9, 0xe2, 0xaf),         // yellow
+            err: Color::Rgb(0xf3, 0x8b, 0xa8),          // red
+            overlay: Color::Rgb(0x18, 0x18, 0x25),      // mantle
         }
     }
 
     /// Catppuccin Latte (light) — pale background, dark text.
     pub fn latte() -> Self {
         Self {
-            surface:      Color::Rgb(0xeb, 0xeb, 0xeb), // mantle-ish (lighter than base)
-            border:       Color::Rgb(0xac, 0xb0, 0xbe), // surface1
+            surface: Color::Rgb(0xeb, 0xeb, 0xeb), // mantle-ish (lighter than base)
+            border: Color::Rgb(0xac, 0xb0, 0xbe),  // surface1
             border_focus: Color::Rgb(0x88, 0x39, 0xef), // mauve
-            text:         Color::Rgb(0x4c, 0x4f, 0x69), // text (dark slate)
-            text_dim:     Color::Rgb(0x5c, 0x5f, 0x77), // subtext1
-            text_faint:   Color::Rgb(0x8c, 0x8f, 0xa1), // overlay0
-            accent:       Color::Rgb(0x88, 0x39, 0xef), // mauve
-            ok:           Color::Rgb(0x40, 0xa0, 0x2b), // green
-            warn:         Color::Rgb(0xdf, 0x8e, 0x1d), // yellow
-            err:          Color::Rgb(0xd2, 0x0f, 0x39), // red
-            overlay:      Color::Rgb(0xe6, 0xe9, 0xef), // surface2
+            text: Color::Rgb(0x4c, 0x4f, 0x69),    // text (dark slate)
+            text_dim: Color::Rgb(0x5c, 0x5f, 0x77), // subtext1
+            text_faint: Color::Rgb(0x8c, 0x8f, 0xa1), // overlay0
+            accent: Color::Rgb(0x88, 0x39, 0xef),  // mauve
+            ok: Color::Rgb(0x40, 0xa0, 0x2b),      // green
+            warn: Color::Rgb(0xdf, 0x8e, 0x1d),    // yellow
+            err: Color::Rgb(0xd2, 0x0f, 0x39),     // red
+            overlay: Color::Rgb(0xe6, 0xe9, 0xef), // surface2
         }
     }
 
     /// Resolve a theme from a config string. Unknown names fall back to mocha.
     pub fn from_name(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
-            "latte" | "light"  => Self::latte(),
-            _                  => Self::mocha(),
+            "latte" | "light" => Self::latte(),
+            _ => Self::mocha(),
         }
     }
 
     // ── style primitives ───────────────────────────────────────────────────
 
-    pub fn text(&self)        -> Style { Style::default().fg(self.text) }
-    pub fn dim(&self)         -> Style { Style::default().fg(self.text_dim) }
-    pub fn faint(&self)       -> Style { Style::default().fg(self.text_faint) }
-    pub fn bold(&self)        -> Style { Style::default().fg(self.text).add_modifier(Modifier::BOLD) }
-    pub fn accent(&self)      -> Style { Style::default().fg(self.accent).add_modifier(Modifier::BOLD) }
-    pub fn label(&self)       -> Style { Style::default().fg(self.text_dim) }
-    pub fn err_style(&self)   -> Style { Style::default().fg(self.err) }
+    pub fn text(&self) -> Style {
+        Style::default().fg(self.text)
+    }
+    pub fn dim(&self) -> Style {
+        Style::default().fg(self.text_dim)
+    }
+    pub fn faint(&self) -> Style {
+        Style::default().fg(self.text_faint)
+    }
+    pub fn bold(&self) -> Style {
+        Style::default().fg(self.text).add_modifier(Modifier::BOLD)
+    }
+    pub fn accent(&self) -> Style {
+        Style::default()
+            .fg(self.accent)
+            .add_modifier(Modifier::BOLD)
+    }
+    pub fn label(&self) -> Style {
+        Style::default().fg(self.text_dim)
+    }
+    pub fn err_style(&self) -> Style {
+        Style::default().fg(self.err)
+    }
 
     pub fn border_style(&self, focused: bool) -> Style {
-        Style::default().fg(if focused { self.border_focus } else { self.border })
+        Style::default().fg(if focused {
+            self.border_focus
+        } else {
+            self.border
+        })
     }
 
     // ── state-aware helpers ────────────────────────────────────────────────
 
     pub fn state_color(&self, state: &str) -> Color {
         match state {
-            "running"            => self.ok,
-            "paused"             => self.warn,
-            "crashed"            => self.err,
+            "running" => self.ok,
+            "paused" => self.warn,
+            "crashed" => self.err,
             "starting…" | "stopping…" | "restarting…" => self.warn,
-            _                    => self.text_faint,
+            _ => self.text_faint,
         }
     }
 
     pub fn state_glyph(&self, state: &str) -> &'static str {
         match state {
-            "running"            => "●",
-            "paused"             => "◐",
-            "crashed"            => "✗",
+            "running" => "●",
+            "paused" => "◐",
+            "crashed" => "✗",
             "starting…" | "stopping…" | "restarting…" => "◌",
-            _                    => "○",
+            _ => "○",
         }
     }
 
@@ -142,8 +164,12 @@ impl Theme {
         if enabled {
             vec![
                 Span::styled("[", Style::default().fg(self.text_faint)),
-                Span::styled(key.to_string(),
-                    Style::default().fg(self.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    key.to_string(),
+                    Style::default()
+                        .fg(self.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled("]", Style::default().fg(self.text_faint)),
                 Span::raw(" "),
                 Span::styled(label.to_string(), Style::default().fg(self.text)),
@@ -151,12 +177,15 @@ impl Theme {
         } else {
             vec![
                 Span::styled("[", Style::default().fg(self.text_faint)),
-                Span::styled(key.to_string(),
-                    Style::default().fg(self.text_faint)),
+                Span::styled(key.to_string(), Style::default().fg(self.text_faint)),
                 Span::styled("]", Style::default().fg(self.text_faint)),
                 Span::raw(" "),
-                Span::styled(label.to_string(),
-                    Style::default().fg(self.text_faint).add_modifier(Modifier::DIM)),
+                Span::styled(
+                    label.to_string(),
+                    Style::default()
+                        .fg(self.text_faint)
+                        .add_modifier(Modifier::DIM),
+                ),
             ]
         }
     }
@@ -165,13 +194,15 @@ impl Theme {
     pub fn section_heading_span<'a>(&self, label: &'a str) -> Span<'a> {
         Span::styled(
             format!("─ {}  ─", label.to_uppercase()),
-            Style::default().fg(self.text_faint).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(self.text_faint)
+                .add_modifier(Modifier::BOLD),
         )
     }
 
     /// Spinner glyph for the currently visible tick (10 frames @ 100 ms ≈ 1 s loop).
     pub fn spinner(&self, tick: u64) -> &'static str {
-        const FRAMES: &[&str] = &["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"];
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         FRAMES[(tick as usize) % FRAMES.len()]
     }
 }

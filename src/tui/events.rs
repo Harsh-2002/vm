@@ -22,7 +22,7 @@ pub enum Action {
 
     // Focus / view toggles.
     CycleFocus,
-    ToggleRaw, // switch between structured detail and raw `virsh dominfo`
+    ToggleRaw, // switch between structured detail and raw VM info
 
     // Mode transitions.
     OpenCreate,
@@ -30,6 +30,7 @@ pub enum Action {
     OpenDelete,
     OpenHelp,
     OpenFilter,
+    ClearFilter,
     CloseToDetail,
 
     // Sort cycle.
@@ -40,7 +41,7 @@ pub enum Action {
     Stop,
     Restart,
 
-    // Console (handled in tui/mod.rs — suspend + exec virsh console).
+    // Console (handled in tui/mod.rs — suspend + serial console attach).
     Console,
     // Browser VNC (handled in tui/mod.rs — suspend + websockify).
     Browser,
@@ -108,14 +109,14 @@ pub fn map_key(app: &App, k: KeyEvent) -> Action {
         return Action::Quit;
     }
     match &app.mode {
-        Mode::Detail        => key_in_detail(k),
-        Mode::EmptyState    => key_in_empty(k),
-        Mode::CreateForm    => key_in_create(k),
-        Mode::ResizeForm    => key_in_resize(k),
+        Mode::Detail => key_in_detail(k),
+        Mode::EmptyState => key_in_empty(app, k),
+        Mode::CreateForm => key_in_create(k),
+        Mode::ResizeForm => key_in_resize(k),
         Mode::ConfirmDelete => key_in_confirm(k),
-        Mode::Help          => key_in_help(k),
-        Mode::Filter        => key_in_filter(k),
-        Mode::Snapshots     => key_in_snapshots(app, k),
+        Mode::Help => key_in_help(k),
+        Mode::Filter => key_in_filter(k),
+        Mode::Snapshots => key_in_snapshots(app, k),
     }
 }
 
@@ -123,11 +124,11 @@ pub fn map_key(app: &App, k: KeyEvent) -> Action {
 fn key_in_detail(k: KeyEvent) -> Action {
     match k.code {
         KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
-        KeyCode::Tab                       => Action::CycleFocus,
+        KeyCode::Tab => Action::CycleFocus,
         KeyCode::Char('j') | KeyCode::Down => Action::Down,
-        KeyCode::Char('k') | KeyCode::Up   => Action::Up,
-        KeyCode::PageDown                  => Action::ScrollDetailDown,
-        KeyCode::PageUp                    => Action::ScrollDetailUp,
+        KeyCode::Char('k') | KeyCode::Up => Action::Up,
+        KeyCode::PageDown => Action::ScrollDetailDown,
+        KeyCode::PageUp => Action::ScrollDetailUp,
         KeyCode::Char('c') => Action::OpenCreate,
         KeyCode::Char('m') => Action::OpenResize,
         KeyCode::Char('d') => Action::OpenDelete,
@@ -146,47 +147,49 @@ fn key_in_detail(k: KeyEvent) -> Action {
     }
 }
 
-/// Empty state: only useful keys are create / help / quit.
-fn key_in_empty(k: KeyEvent) -> Action {
+/// Empty state: create / filter / help / quit (Esc clears an active filter).
+fn key_in_empty(app: &App, k: KeyEvent) -> Action {
     match k.code {
+        KeyCode::Esc if !app.filter.is_empty() => Action::ClearFilter,
         KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
         KeyCode::Char('c') => Action::OpenCreate,
+        KeyCode::Char('/') => Action::OpenFilter,
         KeyCode::Char('?') => Action::OpenHelp,
-        KeyCode::Tab       => Action::CycleFocus,
+        KeyCode::Tab => Action::CycleFocus,
         _ => Action::Noop,
     }
 }
 
 fn key_in_create(k: KeyEvent) -> Action {
     match k.code {
-        KeyCode::Esc       => Action::CloseToDetail,
-        KeyCode::Enter     => Action::SubmitCreate,
-        KeyCode::Tab       => Action::CreateNext,
-        KeyCode::BackTab   => Action::CreatePrev,
-        KeyCode::Left      => Action::CreateLeft,
-        KeyCode::Right     => Action::CreateRight,
-        KeyCode::Home      => Action::CreateHome,
-        KeyCode::End       => Action::CreateEnd,
+        KeyCode::Esc => Action::CloseToDetail,
+        KeyCode::Enter => Action::SubmitCreate,
+        KeyCode::Tab | KeyCode::Down => Action::CreateNext,
+        KeyCode::BackTab | KeyCode::Up => Action::CreatePrev,
+        KeyCode::Left => Action::CreateLeft,
+        KeyCode::Right => Action::CreateRight,
+        KeyCode::Home => Action::CreateHome,
+        KeyCode::End => Action::CreateEnd,
         KeyCode::Backspace => Action::CreateBackspace,
-        KeyCode::Delete    => Action::CreateDelete,
-        KeyCode::Char(c)   => Action::CreateInsert(c),
+        KeyCode::Delete => Action::CreateDelete,
+        KeyCode::Char(c) => Action::CreateInsert(c),
         _ => Action::Noop,
     }
 }
 
 fn key_in_resize(k: KeyEvent) -> Action {
     match k.code {
-        KeyCode::Esc       => Action::CloseToDetail,
-        KeyCode::Enter     => Action::SubmitResize,
-        KeyCode::Tab       => Action::ResizeNext,
-        KeyCode::BackTab   => Action::ResizePrev,
-        KeyCode::Left      => Action::ResizeLeft,
-        KeyCode::Right     => Action::ResizeRight,
-        KeyCode::Home      => Action::ResizeHome,
-        KeyCode::End       => Action::ResizeEnd,
+        KeyCode::Esc => Action::CloseToDetail,
+        KeyCode::Enter => Action::SubmitResize,
+        KeyCode::Tab | KeyCode::Down => Action::ResizeNext,
+        KeyCode::BackTab | KeyCode::Up => Action::ResizePrev,
+        KeyCode::Left => Action::ResizeLeft,
+        KeyCode::Right => Action::ResizeRight,
+        KeyCode::Home => Action::ResizeHome,
+        KeyCode::End => Action::ResizeEnd,
         KeyCode::Backspace => Action::ResizeBackspace,
-        KeyCode::Delete    => Action::ResizeDelete,
-        KeyCode::Char(c)   => Action::ResizeInsert(c),
+        KeyCode::Delete => Action::ResizeDelete,
+        KeyCode::Char(c) => Action::ResizeInsert(c),
         _ => Action::Noop,
     }
 }
@@ -201,7 +204,9 @@ fn key_in_confirm(k: KeyEvent) -> Action {
 
 fn key_in_help(k: KeyEvent) -> Action {
     match k.code {
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => Action::CloseToDetail,
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => {
+            Action::CloseToDetail
+        }
         _ => Action::Noop,
     }
 }
@@ -218,30 +223,30 @@ fn key_in_snapshots(app: &App, k: KeyEvent) -> Action {
         };
     }
     match k.code {
-        KeyCode::Esc | KeyCode::Char('q')   => Action::CloseToDetail,
-        KeyCode::Tab                        => Action::CycleFocus,
-        KeyCode::Down | KeyCode::Char('j')  => Action::SnapshotsDown,
-        KeyCode::Up   | KeyCode::Char('k')  => Action::SnapshotsUp,
-        KeyCode::Char('n')                  => Action::SnapshotsNew,
-        KeyCode::Char('r')                  => Action::SnapshotsRevertConfirm,
-        KeyCode::Char('d')                  => Action::SnapshotsDeleteConfirm,
+        KeyCode::Esc | KeyCode::Char('q') => Action::CloseToDetail,
+        KeyCode::Tab => Action::CycleFocus,
+        KeyCode::Down | KeyCode::Char('j') => Action::SnapshotsDown,
+        KeyCode::Up | KeyCode::Char('k') => Action::SnapshotsUp,
+        KeyCode::Char('n') => Action::SnapshotsNew,
+        KeyCode::Char('r') => Action::SnapshotsRevertConfirm,
+        KeyCode::Char('d') => Action::SnapshotsDeleteConfirm,
         _ => Action::Noop,
     }
 }
 
 fn key_in_filter(k: KeyEvent) -> Action {
     match k.code {
-        KeyCode::Esc       => Action::FilterCancel,
-        KeyCode::Enter     => Action::FilterCommit,
-        KeyCode::Left      => Action::FilterLeft,
-        KeyCode::Right     => Action::FilterRight,
+        KeyCode::Esc => Action::FilterCancel,
+        KeyCode::Enter => Action::FilterCommit,
+        KeyCode::Left => Action::FilterLeft,
+        KeyCode::Right => Action::FilterRight,
         KeyCode::Backspace => Action::FilterBackspace,
-        KeyCode::Delete    => Action::FilterDelete,
+        KeyCode::Delete => Action::FilterDelete,
         // While typing in filter, ↑/↓ still navigate the list (matches the
         // user's expectation when they're refining a search).
-        KeyCode::Down      => Action::Down,
-        KeyCode::Up        => Action::Up,
-        KeyCode::Char(c)   => Action::FilterInsert(c),
+        KeyCode::Down => Action::Down,
+        KeyCode::Up => Action::Up,
+        KeyCode::Char(c) => Action::FilterInsert(c),
         _ => Action::Noop,
     }
 }

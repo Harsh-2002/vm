@@ -5,10 +5,10 @@ set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
-require_qvm   # no root needed for completions
+require_vm   # no root needed for completions
 
 for shell in bash zsh fish; do
-    out="$(qvm completions "$shell" 2>/dev/null)"
+    out="$(vm completions "$shell" 2>/dev/null)"
     [ -n "$out" ] || fail "no output for $shell"
 
     # Each must reference our actual subcommand names.

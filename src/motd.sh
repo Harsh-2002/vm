@@ -1,16 +1,16 @@
 #!/bin/sh
-# /etc/profile.d/qvm-motd.sh — installed by qvm cloud-init.
+# /etc/profile.d/vm-motd.sh — installed by vm cloud-init.
 #
 # Pure POSIX sh, feature-detected. Every external tool is guarded by
 # `command -v` so missing utilities (lastlog on Alpine, ifconfig on
 # busybox, etc.) silently drop the corresponding row instead of erroring.
 #
-# Colour palette + default mode are baked in below. `qvm` overwrites
+# Colour palette + default mode are baked in below. `vm` overwrites
 # them by literal string-replace before the script is dropped into the
 # cloud-init seed. Each *_ESC value is the ANSI sequence MINUS its ESC
 # prefix (so the file is grep-friendly + diff-friendly).
 
-# ── configurable knobs (qvm rewrites these lines) ───────────────────
+# ── configurable knobs (vm rewrites these lines) ───────────────────
 COLOR_MODE_DEFAULT="auto"   # auto | always | never
 LABEL_ESC='[0;36m'          # field labels (cyan)
 BOLD_ESC='[1m'              # hostname banner (bold)

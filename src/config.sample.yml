@@ -1,15 +1,26 @@
-# qvm config. Every key is optional — omit any line to keep the default.
+# vm config. Every key is optional — omit any line to keep the default.
 
 ssh_keys: []
 
 paths:
-  images:    /var/lib/qvm/images
-  vms:       /var/lib/qvm/vms
-  cloudinit: /var/lib/qvm/cloudinit
+  images:    /var/lib/vm/images
+  vms:       /var/lib/vm/vms
+  cloudinit: /var/lib/vm/cloudinit
+  run:       /run/vm          # QMP / guest-agent / serial sockets and pidfiles
+
+# Advanced QEMU overrides (optional). Defaults discover QEMU on PATH,
+# use KVM acceleration, and look in standard OVMF/AAVMF locations.
+# qemu:
+#   system_bin: /usr/bin/qemu-system-x86_64
+#   img_bin: /usr/bin/qemu-img
+#   accel: kvm
+#   firmware_code: /usr/share/OVMF/OVMF_CODE_4M.fd
+#   firmware_vars: /usr/share/OVMF/OVMF_VARS_4M.fd
 
 network:
-  bridge: br0
-  dns:    []               # e.g. [1.1.1.1, 8.8.8.8]; only used with `qvm run --ip ...`
+  mode:   user             # user (NAT, no bridge needed) | bridge (LAN) | none
+  bridge: br0              # Linux bridge used when mode is `bridge`
+  dns:    []               # e.g. [1.1.1.1, 8.8.8.8]; only used with `vm run --ip ...`
 
 defaults:
   distro:       debian:13
@@ -29,3 +40,16 @@ tui:
 motd:
   enable: true
   color:  auto             # auto | always | never
+
+# Custom distro entries merge with built-ins. Variants are keyed by host arch.
+# distros:
+#   "ubuntu:22.04":
+#     shell: /bin/bash
+#     uefi: false
+#     arch:
+#       x86_64:
+#         image: ubuntu-22.04-amd64.qcow2
+#         url: https://cloud-images.ubuntu.com/releases/jammy/release/ubuntu-22.04-server-cloudimg-amd64.img
+#       aarch64:
+#         image: ubuntu-22.04-arm64.qcow2
+#         url: https://cloud-images.ubuntu.com/releases/jammy/release/ubuntu-22.04-server-cloudimg-arm64.img

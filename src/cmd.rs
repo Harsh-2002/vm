@@ -7,7 +7,9 @@ use std::process::{Command, Stdio};
 /// Run a command, return stdout. Fail if the command exits non-zero
 /// or if the binary is missing.
 pub fn run<I, S>(prog: &str, args: I) -> Result<String>
-where I: IntoIterator<Item = S>, S: AsRef<OsStr>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
 {
     let out = Command::new(prog)
         .args(args)
@@ -25,10 +27,11 @@ where I: IntoIterator<Item = S>, S: AsRef<OsStr>
 }
 
 /// Like `run`, but discard stdout and inherit stderr (so progress shows live).
-/// stdin is null'd — appropriate for non-interactive batch programs (wget,
-/// qemu-img, virt-install). Use [`run_tty`] for interactive children.
+/// stdin is null'd — appropriate for non-interactive batch programs (qemu-img).
 pub fn run_inherit<I, S>(prog: &str, args: I) -> Result<()>
-where I: IntoIterator<Item = S>, S: AsRef<OsStr>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
 {
     let status = Command::new(prog)
         .args(args)
@@ -47,34 +50,13 @@ where I: IntoIterator<Item = S>, S: AsRef<OsStr>
     Ok(())
 }
 
-/// Run an interactive child: inherit ALL three stdio. Use this only when
-/// the child needs keyboard input (`virsh console`, `virsh edit`). For
-/// batch downloads/conversions, prefer [`run_inherit`] (stdin null'd).
-pub fn run_tty<I, S>(prog: &str, args: I) -> Result<()>
-where I: IntoIterator<Item = S>, S: AsRef<OsStr>
-{
-    let status = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| Error::User(format!("cannot run `{prog}`: {e}")))?;
-    if !status.success() {
-        return Err(Error::Command {
-            cmd: prog.into(),
-            status: status.code().unwrap_or(-1),
-            stderr: String::new(),
-        });
-    }
-    Ok(())
-}
-
-/// Replace this process with another (for `qvm console`, `qvm vnc --open`, etc.).
+/// Replace this process with another (for `vm console`, `vm vnc --open`, etc.).
 /// Returns only on error.
 #[allow(dead_code)]
 pub fn exec<I, S>(prog: &str, args: I) -> Result<()>
-where I: IntoIterator<Item = S>, S: AsRef<OsStr>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
 {
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(prog);
@@ -84,8 +66,12 @@ where I: IntoIterator<Item = S>, S: AsRef<OsStr>
 
 /// True if the binary is in PATH.
 pub fn have(prog: &str) -> bool {
-    Command::new("sh").arg("-c").arg(format!("command -v {prog} >/dev/null 2>&1"))
-        .status().map(|s| s.success()).unwrap_or(false)
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {prog} >/dev/null 2>&1"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Require a binary or fail with a helpful message.

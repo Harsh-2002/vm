@@ -6,7 +6,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// User-facing error - print and exit 1, no stack trace.
     User(String),
-    /// External command (virsh, qemu-img, ...) returned non-zero.
+    /// External command (qemu-img, ...) returned non-zero.
     Command {
         cmd: String,
         status: i32,
@@ -16,24 +16,29 @@ pub enum Error {
     Io(std::io::Error),
     /// YAML parsing — user config.
     Yaml(serde_yaml::Error),
-    /// TOML parsing — only the export/import qvm-meta sidecar uses TOML now.
-    Toml(toml::de::Error),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::User(m) => write!(f, "{m}"),
-            Error::Command { cmd, status, stderr } => {
+            Error::Command {
+                cmd,
+                status,
+                stderr,
+            } => {
                 if stderr.is_empty() {
                     write!(f, "command `{cmd}` failed (exit {status})")
                 } else {
-                    write!(f, "command `{cmd}` failed (exit {status}):\n{}", stderr.trim())
+                    write!(
+                        f,
+                        "command `{cmd}` failed (exit {status}):\n{}",
+                        stderr.trim()
+                    )
                 }
             }
             Error::Io(e) => write!(f, "{e}"),
             Error::Yaml(e) => write!(f, "config parse error: {e}"),
-            Error::Toml(e) => write!(f, "metadata parse error: {e}"),
         }
     }
 }
@@ -41,13 +46,14 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self { Error::Io(e) }
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
 }
 impl From<serde_yaml::Error> for Error {
-    fn from(e: serde_yaml::Error) -> Self { Error::Yaml(e) }
-}
-impl From<toml::de::Error> for Error {
-    fn from(e: toml::de::Error) -> Self { Error::Toml(e) }
+    fn from(e: serde_yaml::Error) -> Self {
+        Error::Yaml(e)
+    }
 }
 
 #[macro_export]

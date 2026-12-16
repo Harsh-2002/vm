@@ -1,16 +1,16 @@
 #!/bin/sh
-# install.sh — install or update qvm.
+# install.sh — install or update vm.
 #
 # POSIX shell. No bashisms. Verify with `shellcheck -s sh install.sh`.
 #
 # Four jobs, nothing more:
-#   1. Install or update /usr/local/bin/qvm from the latest GitHub Release.
-#   2. Ensure host dependencies are present (via `qvm doctor --install`).
+#   1. Install or update /usr/local/bin/vm from the latest GitHub Release.
+#   2. Ensure host dependencies are present (via `vm doctor --install`).
 #   3. Detect the user's shell and drop in completions.
 #   4. Print the source-reload command so completions are live immediately.
 #
 # Output is minimal on purpose. Configuration is NOT this script's job —
-# run `sudo qvm` after install for the interactive onboarding wizard.
+# run `sudo vm` after install for the interactive onboarding wizard.
 #
 # Releases follow CalVer (YYYY.M.D) and there is only ever one active
 # release at a time — see CLAUDE.md § Release policy. The URL below
@@ -18,14 +18,14 @@
 # whatever the current release is, so this script never goes stale.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Harsh-2002/qvm/main/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/Harsh-2002/vm/main/install.sh | sudo sh
 #
 # Tested on Debian, Ubuntu, Fedora, Alpine, Arch.
 set -eu
 
-REPO="Harsh-2002/qvm"
+REPO="Harsh-2002/vm"
 BIN_DIR="/usr/local/bin"
-BIN="${BIN_DIR}/qvm"
+BIN="${BIN_DIR}/vm"
 
 die() { printf '\033[31m✗\033[0m %s\n' "$*" >&2; exit 1; }
 ok()  { printf '\033[32m✓\033[0m %s\n' "$*"; }
@@ -39,9 +39,9 @@ command -v unzip >/dev/null 2>&1 || die "unzip missing."
 # ── arch detection ────────────────────────────────────────────────────────────
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in
-    x86_64)  ARTIFACT_NAME="qvm-linux-amd64-static" ;;
-    aarch64) ARTIFACT_NAME="qvm-linux-arm64-static" ;;
-    *) die "unsupported arch '$HOST_ARCH' (qvm ships amd64 and arm64)." ;;
+    x86_64)  ARTIFACT_NAME="vm-linux-amd64-static" ;;
+    aarch64) ARTIFACT_NAME="vm-linux-arm64-static" ;;
+    *) die "unsupported arch '$HOST_ARCH' (vm ships amd64 and arm64)." ;;
 esac
 # `releases/latest/download/` is a stable GitHub-side redirect — no need
 # to hit the API, no auth, works under `curl -L`. If no release exists
@@ -56,18 +56,21 @@ ACTION="installed"
 TMP="$(mktemp -d)"
 # shellcheck disable=SC2064
 trap "rm -rf '$TMP'" EXIT
-if ! curl -fsSL -o "$TMP/qvm.zip" "$ARTIFACT_URL"; then
+if ! curl -fsSL -o "$TMP/vm.zip" "$ARTIFACT_URL"; then
     die "could not download $ARTIFACT_URL — has a release been cut yet? See https://github.com/${REPO}/releases"
 fi
-unzip -qo "$TMP/qvm.zip" -d "$TMP"
-chmod +x "$TMP/qvm"
-"$TMP/qvm" --version >/dev/null 2>&1 || die "binary failed sanity check."
-install -m 0755 "$TMP/qvm" "$BIN"
-ok "qvm $ACTION → $BIN"
+unzip -qo "$TMP/vm.zip" -d "$TMP"
+chmod +x "$TMP/vm"
+"$TMP/vm" --version >/dev/null 2>&1 || die "binary failed sanity check."
+install -m 0755 "$TMP/vm" "$BIN"
+ok "vm $ACTION → $BIN"
 
 # ── 2. host deps ──────────────────────────────────────────────────────────────
-"$BIN" doctor --install --yes >/dev/null 2>&1 || true
-ok "host dependencies checked"
+if "$BIN" doctor --install --yes >/dev/null 2>&1; then
+    ok "host dependencies ready (QEMU, KVM, firmware)"
+else
+    printf '\033[33m!\033[0m host dependencies incomplete — run: vm doctor --install\n' >&2
+fi
 
 # ── 3. completions (shell-aware, written to every known-good location) ──────
 #
@@ -87,8 +90,8 @@ case "$SHELL_BASE" in
         # Both well-known paths. The first is bash-completion ≥ 2.0's
         # preferred location; the second is the older convention some
         # distros still ship. Writing both keeps every distro happy.
-        D1="/usr/share/bash-completion/completions/qvm"
-        D2="/etc/bash_completion.d/qvm"
+        D1="/usr/share/bash-completion/completions/vm"
+        D2="/etc/bash_completion.d/vm"
         mkdir -p "$(dirname "$D1")" "$(dirname "$D2")"
         "$BIN" completions bash > "$D1" 2>/dev/null
         cp "$D1" "$D2" 2>/dev/null || true
@@ -97,10 +100,10 @@ case "$SHELL_BASE" in
         ;;
     zsh)
         # Try the existing fpath directories first; create site-functions
-        # as a fallback. _qvm uses #compdef so any fpath entry works.
+        # as a fallback. _vm uses #compdef so any fpath entry works.
         for d in /usr/share/zsh/site-functions /usr/share/zsh/vendor-completions; do
             if [ -d "$d" ] || mkdir -p "$d" 2>/dev/null; then
-                DEST="$d/_qvm"
+                DEST="$d/_vm"
                 "$BIN" completions zsh > "$DEST" 2>/dev/null
                 break
             fi
@@ -110,7 +113,7 @@ case "$SHELL_BASE" in
         RELOAD="autoload -U compinit && compinit -u"
         ;;
     fish)
-        DEST="/usr/share/fish/completions/qvm.fish"
+        DEST="/usr/share/fish/completions/vm.fish"
         mkdir -p "$(dirname "$DEST")"
         "$BIN" completions fish > "$DEST" 2>/dev/null
         # fish reloads completions on directory change; no manual reload
@@ -135,4 +138,4 @@ elif [ -n "${DEST:-}" ]; then
 fi
 
 # ── done ──────────────────────────────────────────────────────────────────────
-ok "ready — run \`sudo qvm\` to start"
+ok "ready — run \`sudo vm\` to start"

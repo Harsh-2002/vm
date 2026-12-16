@@ -5,19 +5,18 @@ use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 struct DistroRow {
-    name:     String,
-    arch:     String,
-    image:    String,
-    osinfo:   String,
+    name: String,
+    arch: String,
+    image: String,
     firmware: &'static str,
-    pulled:   bool,
+    pulled: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct ImageRow {
-    image:  String,
+    image: String,
     exists: bool,
-    bytes:  Option<u64>,
+    bytes: Option<u64>,
 }
 
 pub fn distros(cfg: &Config, json: bool) -> Result<()> {
@@ -29,12 +28,15 @@ pub fn distros(cfg: &Config, json: bool) -> Result<()> {
             Err(_) => continue,
         };
         let pulled = cfg.paths.images.join(image).exists();
-        let firmware = if d.uefi || crate::arch::is_arm() { "uefi" } else { "bios" };
+        let firmware = if d.uefi || crate::arch::is_arm() {
+            "uefi"
+        } else {
+            "bios"
+        };
         rows.push(DistroRow {
             name: key.clone(),
             arch: host.to_string(),
             image: image.to_string(),
-            osinfo: d.osinfo.clone(),
             firmware,
             pulled,
         });
@@ -72,9 +74,13 @@ pub fn images(cfg: &Config, json: bool) -> Result<()> {
         let p = cfg.paths.images.join(image);
         let (exists, bytes) = match std::fs::metadata(&p) {
             Ok(m) if m.is_file() => (true, Some(m.len())),
-            _                    => (false, None),
+            _ => (false, None),
         };
-        rows.push(ImageRow { image: image.to_string(), exists, bytes });
+        rows.push(ImageRow {
+            image: image.to_string(),
+            exists,
+            bytes,
+        });
     }
     if json {
         return print_json(&rows);
@@ -88,7 +94,7 @@ pub fn images(cfg: &Config, json: bool) -> Result<()> {
     for r in &rows {
         let size = match r.bytes {
             Some(b) => human_bytes(b),
-            None    => style::dim("-").to_string(),
+            None => style::dim("-").to_string(),
         };
         println!("  {:<40} {:<7} {}", r.image, style::yes_no(r.exists), size);
     }
@@ -96,15 +102,23 @@ pub fn images(cfg: &Config, json: bool) -> Result<()> {
 }
 
 fn print_json<T: Serialize>(rows: &T) -> Result<()> {
-    let s = serde_json::to_string_pretty(rows)
-        .map_err(|e| Error::User(format!("json encode: {e}")))?;
+    let s =
+        serde_json::to_string_pretty(rows).map_err(|e| Error::User(format!("json encode: {e}")))?;
     println!("{s}");
     Ok(())
 }
 
 fn human_bytes(n: u64) -> String {
-    const U: [&str; 5] = ["B","K","M","G","T"];
-    let mut v = n as f64; let mut i = 0;
-    while v >= 1024.0 && i < U.len()-1 { v /= 1024.0; i += 1; }
-    if i == 0 { format!("{n}B") } else { format!("{v:.1}{}", U[i]) }
+    const U: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n}B")
+    } else {
+        format!("{v:.1}{}", U[i])
+    }
 }

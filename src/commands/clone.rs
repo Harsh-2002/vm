@@ -1,78 +1,93 @@
-//! `qvm clone <src> <dst>` — duplicate an existing VM.
+//! `vm clone <src> <dst>` — duplicate an existing VM.
 //!
-//! Three modes (mirrors `qvm export`):
-//!   - **Live** (`--live`): take a `--quiesce` disk-only snapshot of the
-//!     running source, convert the now-read-only base into the clone's
-//!     disk, then `blockcommit --active --pivot` to merge the overlay
-//!     back. Crash-consistent, zero downtime. Requires a responsive
-//!     qemu-guest-agent in the source.
-//!   - **Stop** (`--stop`): if the source is running, shut it down
-//!     cleanly, convert, then restart it. Brief downtime on the source.
-//!   - **Auto** (default): live if source is running and the guest
-//!     agent answers; offline if source is stopped; **error** if the
-//!     source is running without an agent — caller must opt in to
-//!     either `--live` (fix the agent) or `--stop` (allow downtime).
-//!
-//! Mechanics common to all modes:
-//!   1. Resolve source's cpus/memory/disk from `virsh dominfo` + `qemu-img info`.
-//!   2. Recover the source's login user and password hash from the
-//!      cloud-init seed on disk (so the clone boots with the same
-//!      credentials the operator already knows).
-//!   3. `qemu-img convert -O qcow2 src dst` — FULL copy, no backing file
-//!      (invariant 3.1). Optionally `qemu-img resize` if `--disk` was
-//!      specified larger than the source.
-//!   4. Build a fresh cloud-init seed for the destination with a new
-//!      `instance-id` (= dst name). cloud-init detects the changed
-//!      instance-id on boot and re-runs per-instance modules — so the
-//!      clone picks up the new hostname, generates fresh SSH host keys,
-//!      and refreshes its machine-id without any in-guest intervention.
-//!   5. `virt-install --import` for the new domain. Detects UEFI from
-//!      the source's domain XML so the clone matches the source's
-//!      firmware path.
+//! Modes mirror export:
+//!   - **Live** (`--live`): QMP external snapshot (overlay), qemu-img convert
+//!     the frozen base into the clone, then QMP block-commit to pivot the
+//!     source back. Requires qemu-guest-agent.
+//!   - **Stop** (`--stop`): stop source cleanly, copy offline, restart.
+//!   - **Auto**: live when running with responsive agent, offline when stopped,
+//!     error when running without agent.
 
 use crate::cloudinit::{login_user_of, Seed};
-use crate::cmd::{require, run as cmd_run, run_inherit};
-use crate::config::Config;
+use crate::cmd::{run as cmd_run, run_inherit};
+use crate::config::{Config, NetworkMode};
 use crate::error::{Error, Result};
-use crate::libvirt;
-use crate::util::require_username;
-use std::path::Path;
+use crate::qemu::{validate_bridge_name, Vm, VmConfig};
+use crate::util::{require_name, require_username};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Auto-detect: live if running + agent, offline if stopped,
-    /// error if running without agent.
     Auto,
-    /// Force live; fail if not running or no guest agent.
     Live,
-    /// Force offline; stop the running source then restart afterward.
     Stop,
 }
 
 #[derive(Debug)]
 pub struct Args {
-    pub src:       String,
-    pub dst:       String,
-    pub mode:      Mode,
-    pub cpus:      Option<u32>,
+    pub src: String,
+    pub dst: String,
+    pub mode: Mode,
+    pub cpus: Option<u32>,
     pub memory_gb: Option<u32>,
-    /// New disk size in GB. Must be >= source's disk; smaller errors out.
-    pub disk_gb:   Option<u32>,
+    pub disk_gb: Option<u32>,
     pub no_autostart: bool,
-    /// `Some(false)` forces nested virt off, `None` inherits cfg.defaults.
-    pub nested:    Option<bool>,
+    pub nested: Option<bool>,
+    pub network: Option<NetworkMode>,
+    pub bridge: Option<String>,
 }
 
-enum Resolved { Live, Offline }
+enum Resolved {
+    Live,
+    Offline,
+}
 
 pub fn run(cfg: &Config, a: Args) -> Result<()> {
-    libvirt::require_defined(&a.src)?;
-    libvirt::require_absent(&a.dst)?;
-    require("virt-install")?;
-    require("qemu-img")?;
-    require("genisoimage")?;
+    let vm = Vm::new(cfg);
+    require_name(&a.src)?;
+    require_name(&a.dst)?;
+    if a.src == a.dst {
+        return Err(Error::User(
+            "source and destination VM names must differ.".into(),
+        ));
+    }
+    // Non-blocking locks acquired in name order; a concurrent clone in the
+    // opposite direction fails fast instead of deadlocking.
+    let (first, second) = if a.src < a.dst {
+        (&a.src, &a.dst)
+    } else {
+        (&a.dst, &a.src)
+    };
+    let _lock_first = vm.lock_operation(first, "clone")?;
+    let _lock_second = vm.lock_operation(second, "clone")?;
+    vm.require_defined(&a.src)?;
+    vm.recover_overlay(&a.src)?;
 
-    let was_running = libvirt::is_running(&a.src);
+    let src_vm = vm.load_config(&a.src)?;
+    vm.require_absent(&a.dst)?;
+    let dst_network_mode = match (a.network, a.bridge.as_deref()) {
+        (Some(NetworkMode::Bridge), _) => NetworkMode::Bridge,
+        (Some(other), Some(_)) => {
+            return Err(Error::User(format!(
+                "--bridge only applies to bridge networking (got --network {other})."
+            )));
+        }
+        (Some(mode), None) => mode,
+        (None, Some(_)) => NetworkMode::Bridge,
+        (None, None) => src_vm.network_mode,
+    };
+    if dst_network_mode == NetworkMode::Bridge {
+        let bridge = a
+            .bridge
+            .as_deref()
+            .or(src_vm.bridge.as_deref())
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or(&cfg.network.bridge);
+        validate_bridge_name(bridge)?;
+    }
+    let was_running = vm.is_running(&a.src);
 
     let resolved = match a.mode {
         Mode::Stop => Resolved::Offline,
@@ -83,266 +98,321 @@ pub fn run(cfg: &Config, a: Args) -> Result<()> {
                     a.src
                 )));
             }
-            super::export::require_guest_agent(&a.src)?;
+            vm.require_guest_agent(&a.src)?;
             Resolved::Live
         }
         Mode::Auto => {
             if !was_running {
                 Resolved::Offline
-            } else if super::export::guest_agent_alive(&a.src) {
+            } else if vm.guest_agent_alive(&a.src) {
                 Resolved::Live
             } else {
                 return Err(Error::User(format!(
                     "source '{src}' is running but qemu-guest-agent is not responsive.\n  \
                      - install/start qemu-guest-agent in the guest, then retry, or\n  \
                      - pass --stop to allow a brief downtime (stop + clone + restart), or\n  \
-                     - stop it manually first: qvm stop {src}",
+                     - stop it manually first: vm stop {src}",
                     src = a.src,
                 )));
             }
         }
     };
 
-    // ── recover source's parameters ──────────────────────────────────────────
-    let src_disk = cfg.vm_disk(&a.src);
+    let src_paths = vm.paths(&a.src);
+    let src_disk = src_paths.disk;
     if !src_disk.exists() {
         return Err(Error::User(format!(
-            "source disk not found at {}. Was '{}' created by qvm?",
-            src_disk.display(), a.src,
+            "source disk not found at {}. Was '{}' created by vm?",
+            src_disk.display(),
+            a.src,
         )));
     }
-    let src_disk_gb = super::export::qemu_img_virtual_size_gb(&src_disk)
-        .ok_or_else(|| Error::User(format!(
-            "could not read source disk size at {}", src_disk.display()
-        )))?;
-    let cpus   = a.cpus.unwrap_or_else(||
-        super::export::dominfo_cpus(&a.src).unwrap_or(cfg.defaults.cpus));
-    let ram_gb = a.memory_gb.unwrap_or_else(||
-        super::export::dominfo_memory_gb(&a.src).unwrap_or(cfg.defaults.memory_gb));
+    let src_disk_gb = vm.disk_virtual_size_gb(&src_disk).ok_or_else(|| {
+        Error::User(format!(
+            "could not read source disk size at {}",
+            src_disk.display()
+        ))
+    })?;
+    let cpus = a.cpus.unwrap_or(src_vm.cpus);
+    let ram_gb = a.memory_gb.unwrap_or(src_vm.memory_gb);
     let disk_gb = match a.disk_gb {
-        Some(n) if n < src_disk_gb => return Err(Error::User(format!(
-            "--disk {n}G is smaller than source ({src_disk_gb}G). qcow2 can't \
-             safely shrink without in-guest cooperation."
-        ))),
+        Some(n) if n < src_disk_gb => {
+            return Err(Error::User(format!(
+                "--disk {n}G is smaller than source ({src_disk_gb}G). qcow2 can't \
+                 safely shrink without in-guest cooperation."
+            )));
+        }
         Some(n) => n,
-        None    => src_disk_gb,
+        None => src_disk_gb,
     };
 
-    // login user from sidecar
-    let user = login_user_of(cfg, &a.src).ok_or_else(|| Error::User(format!(
-        "no .vmuser sidecar for '{}' — clone needs the source's login user. \
-         Was the source created by qvm?", a.src
-    )))?;
+    let user = login_user_of(cfg, &a.src).ok_or_else(|| {
+        Error::User(format!(
+            "no .vmuser sidecar for '{}' — clone needs the source's login user. \
+             Was the source created by vm?",
+            a.src
+        ))
+    })?;
     require_username(&user)?;
 
-    // password hash + shell from source user-data
-    let src_userdata = cfg.vm_ci_dir(&a.src).join("user-data");
+    let src_userdata = src_paths.ci_dir.join("user-data");
     if !src_userdata.exists() {
         return Err(Error::User(format!(
             "source user-data missing at {}. Cannot recover credentials for \
              clone; re-create '{}' instead.",
-            src_userdata.display(), a.src,
+            src_userdata.display(),
+            a.src,
         )));
     }
-    let src_ud = std::fs::read_to_string(&src_userdata)?;
-    let pw_hash = extract_passwd_hash(&src_ud).ok_or_else(|| Error::User(format!(
-        "could not find passwd hash in {}. Source's cloud-init seed is missing \
-         the user's password hash.", src_userdata.display(),
-    )))?;
+    let src_ud = fs::read_to_string(&src_userdata)?;
+    let pw_hash = extract_passwd_hash(&src_ud).ok_or_else(|| {
+        Error::User(format!(
+            "could not find passwd hash in {}. Source's cloud-init seed is missing \
+             the user's password hash.",
+            src_userdata.display(),
+        ))
+    })?;
     let shell = extract_shell(&src_ud).unwrap_or_else(|| "/bin/bash".to_string());
 
-    // UEFI: detect by checking source's domain XML for an <nvram> element,
-    // which is only present on UEFI-booted domains.
-    let src_xml = cmd_run("virsh", ["dumpxml", &a.src])?;
-    let uefi = src_xml.contains("<nvram") || src_xml.contains("OVMF") || crate::arch::is_arm();
-
-    // osinfo: try to pull `libosinfo:os id` from the source XML; default to
-    // generic linux. require=off keeps virt-install non-fatal on misses.
-    let osinfo = extract_osinfo(&src_xml).unwrap_or_else(|| "linux2022".to_string());
-
     cfg.ensure_dirs()?;
-    let dst_disk = cfg.vm_disk(&a.dst);
-    let dst_iso  = cfg.vm_seed_iso(&a.dst);
-    let dst_ci   = cfg.vm_ci_dir(&a.dst);
-
-    // ── copy disk: FULL convert, no backing file ─────────────────────────────
+    let dst_paths = vm.paths(&a.dst);
+    let img_bin = vm.qemu_img_bin();
     use crate::style as s;
-    let mode_label = match resolved { Resolved::Live => "live", Resolved::Offline => "offline" };
-    println!("{} cloning '{}' → '{}' ({src_disk_gb}G disk, {mode_label})",
-        s::label("clone:"), a.src, a.dst);
+    let mode_label = match resolved {
+        Resolved::Live => "live",
+        Resolved::Offline => "offline",
+    };
+    println!(
+        "{} cloning '{}' → '{}' ({src_disk_gb}G disk, {mode_label})",
+        s::label("clone:"),
+        a.src,
+        a.dst
+    );
+
+    let mut restart_guard = RestartGuard {
+        vm: &vm,
+        name: a.src.clone(),
+        armed: false,
+    };
 
     match resolved {
         Resolved::Live => {
-            live_clone_disk(&a.src, &src_disk, &dst_disk)?;
+            let overlay = vm.paths(&a.src).overlay;
+            vm.create_external_snapshot(&a.src, &overlay)?;
+            let convert_res = run_inherit(
+                &img_bin,
+                [
+                    "convert",
+                    "-p",
+                    "-O",
+                    "qcow2",
+                    src_disk.to_string_lossy().as_ref(),
+                    dst_paths.disk.to_string_lossy().as_ref(),
+                ],
+            );
+            let commit_res = vm.commit_overlay(&a.src, &src_disk, &overlay);
+            match (convert_res, commit_res) {
+                (Ok(()), Ok(())) => {}
+                (Err(e), Ok(())) => {
+                    let _ = fs::remove_file(&dst_paths.disk);
+                    return Err(Error::User(format!(
+                        "live clone: disk convert failed mid-snapshot ({e}); source was restored with block-commit. Rerun with --stop for a clean offline clone."
+                    )));
+                }
+                (Ok(()), Err(e)) => {
+                    return Err(Error::User(format!(
+                        "live clone: clone disk was written at {}, but committing the source overlay {} failed: {e}\nThe source may still be running on the overlay. Do not delete it; recover before retrying.",
+                        dst_paths.disk.display(),
+                        overlay.display()
+                    )));
+                }
+                (Err(e), Err(commit_err)) => {
+                    return Err(Error::User(format!(
+                        "live clone: disk convert failed ({e}) AND overlay commit failed ({commit_err}). Source '{}' may still be running on overlay {} — do not delete it.",
+                        a.src,
+                        overlay.display()
+                    )));
+                }
+            }
         }
         Resolved::Offline => {
             if was_running {
-                println!("{} stopping '{}' for clean clone...", s::label("clone:"), a.src);
-                super::export::stop_and_wait(&a.src)?;
+                println!(
+                    "{} stopping '{}' for clean clone...",
+                    s::label("clone:"),
+                    a.src
+                );
+                vm.stop_and_wait(&a.src, Duration::from_secs(60))?;
+                restart_guard.armed = true;
             }
-            run_inherit("qemu-img", [
-                "convert", "-p", "-O", "qcow2",
-                src_disk.to_str().unwrap(),
-                dst_disk.to_str().unwrap(),
-            ])?;
+            vm.recover_overlay(&a.src)?;
+            let convert_res = run_inherit(
+                &img_bin,
+                [
+                    "convert",
+                    "-p",
+                    "-O",
+                    "qcow2",
+                    src_disk.to_string_lossy().as_ref(),
+                    dst_paths.disk.to_string_lossy().as_ref(),
+                ],
+            );
+            if let Err(e) = convert_res {
+                let _ = fs::remove_file(&dst_paths.disk);
+                // Drop guard restarts the source on return.
+                return Err(e);
+            }
+            restart_guard.restart_now()?;
         }
     }
 
-    if disk_gb > src_disk_gb {
-        cmd_run("qemu-img", [
-            "resize", "-q",
-            dst_disk.to_str().unwrap(),
-            &format!("{disk_gb}G"),
-        ])?;
-    }
+    let cleanup_dst = |paths: &crate::qemu::VmPaths| {
+        let _ = fs::remove_file(&paths.disk);
+        let _ = fs::remove_file(&paths.seed_iso);
+        let _ = fs::remove_dir_all(&paths.ci_dir);
+    };
 
-    // ── fresh cloud-init seed (new instance-id triggers re-run) ──────────────
-    println!("{} generating cloud-init seed for '{}'...", s::label("clone:"), a.dst);
-    Seed {
+    if disk_gb > src_disk_gb {
+        if let Err(e) = cmd_run(
+            &img_bin,
+            [
+                "resize",
+                "-q",
+                dst_paths.disk.to_string_lossy().as_ref(),
+                &format!("{disk_gb}G"),
+            ],
+        ) {
+            cleanup_dst(&dst_paths);
+            return Err(e);
+        }
+    }
+    let _ = fs::set_permissions(&dst_paths.disk, fs::Permissions::from_mode(0o600));
+
+    println!(
+        "{} generating cloud-init seed for '{}'...",
+        s::label("clone:"),
+        a.dst
+    );
+    let seed = Seed {
         vm_name: &a.dst,
         login_user: &user,
         login_shell: &shell,
         password_hash: &pw_hash,
         ssh_keys: &cfg.ssh_keys,
         grub_timeout: cfg.defaults.grub_timeout,
-        motd: if cfg.motd.enable { Some(&cfg.motd) } else { None },
-        upgrade: false,   // clones never trigger a fresh package upgrade
-        swap_mb: None,    // any swapfile on the source disk persists into the clone
-        network: None,    // DHCP — cloning a static-IP source would otherwise collide
-    }.build(&dst_ci, &dst_iso)?;
-
-    // ── define + start ──────────────────────────────────────────────────────
-    println!("{} defining and starting '{}'...", s::label("clone:"), a.dst);
-    let memory_mb = (ram_gb as u64) * 1024;
-    let cpus_str   = cpus.to_string();
-    let memory_str = memory_mb.to_string();
-    let osinfo_arg = format!("name={},require=off", osinfo);
-    let netarg     = format!("bridge={},model=virtio", cfg.network.bridge);
-    let diskarg    = format!("path={},format=qcow2,bus=virtio", dst_disk.display());
-    let cdromarg   = format!("path={},device=cdrom", dst_iso.display());
-    let vncarg     = format!("vnc,listen={}", cfg.vnc.bind);
-
-    let nested = a.nested.unwrap_or(cfg.defaults.nested);
-    let cpu_arg: String = if nested { "host-passthrough".into() }
-                          else      { "host-model,-vmx,-svm".into() };
-
-    let mut args: Vec<String> = vec![
-        "--name".into(),       a.dst.clone(),
-        "--memory".into(),     memory_str,
-        "--vcpus".into(),      cpus_str,
-        "--cpu".into(),        cpu_arg,
-        "--disk".into(),       diskarg,
-        "--disk".into(),       cdromarg,
-        "--osinfo".into(),     osinfo_arg,
-        "--graphics".into(),   vncarg,
-        "--network".into(),    netarg,
-        "--channel".into(),    "unix,target_type=virtio,name=org.qemu.guest_agent.0".into(),
-        "--memballoon".into(), "model=virtio".into(),
-        "--import".into(),
-        "--noautoconsole".into(),
-    ];
-    if crate::arch::is_arm() {
-        args.push("--arch".into());    args.push("aarch64".into());
-        args.push("--machine".into()); args.push("virt".into());
-        args.push("--boot".into());    args.push("uefi,loader.secure=no".into());
-    } else if uefi {
-        args.push("--machine".into()); args.push("q35".into());
-        args.push("--boot".into());    args.push("uefi,loader.secure=no".into());
-    }
-    run_inherit("virt-install", args.iter().map(|s| s.as_str()))?;
-
-    let autostart = !a.no_autostart && cfg.defaults.autostart;
-    if autostart { libvirt::autostart_on(&a.dst)?; }
-
-    // ── restart the source if we stopped it for an offline clone ────────────
-    if matches!(resolved, Resolved::Offline) && was_running {
-        println!("{} restarting source '{}'", s::label("clone:"), a.src);
-        let _ = libvirt::start(&a.src);
+        motd: if cfg.motd.enable {
+            Some(&cfg.motd)
+        } else {
+            None
+        },
+        upgrade: false,
+        swap_mb: None,
+        network: None,
+    };
+    if let Err(e) = seed.build(&dst_paths.ci_dir, &dst_paths.seed_iso) {
+        cleanup_dst(&dst_paths);
+        return Err(e);
     }
 
-    // ── summary ─────────────────────────────────────────────────────────────
+    let nested = a.nested.unwrap_or(src_vm.nested);
+    if src_vm.static_ip.is_some() {
+        println!(
+            "{} source had a static IP; clone will use DHCP to avoid address conflicts",
+            s::label("note:")
+        );
+    }
+    let mut dst_vm = VmConfig::new(
+        cfg,
+        &a.dst,
+        &src_vm.distro,
+        cpus,
+        ram_gb,
+        disk_gb,
+        nested,
+        src_vm.uefi || crate::arch::is_arm(),
+        Some(user.clone()),
+        None,
+    );
+    dst_vm.network_mode = dst_network_mode;
+    dst_vm.bridge = if dst_network_mode == NetworkMode::Bridge {
+        a.bridge.clone().or_else(|| src_vm.bridge.clone())
+    } else {
+        None
+    };
+    dst_vm.autostart = !a.no_autostart && cfg.defaults.autostart;
+    if let Err(e) = vm.save_config(&dst_vm) {
+        cleanup_dst(&dst_paths);
+        return Err(e);
+    }
+
+    println!(
+        "{} defining and starting '{}'...",
+        s::label("clone:"),
+        a.dst
+    );
+    if let Err(e) = vm.start(&a.dst) {
+        cleanup_dst(&dst_paths);
+        let _ = fs::remove_file(vm.paths(&a.dst).meta);
+        return Err(e);
+    }
+    if dst_vm.autostart {
+        let _ = vm.enable_autostart(&a.dst);
+    }
+
     println!();
-    println!("{} {}",
-        s::ok("✓"), s::ok(format!("VM '{}' cloned from '{}' ({mode_label})", a.dst, a.src)));
+    println!(
+        "{} {}",
+        s::ok("✓"),
+        s::ok(format!(
+            "VM '{}' cloned from '{}' ({mode_label})",
+            a.dst, a.src
+        ))
+    );
     println!(
         "  {} {cpus}   {} {ram_gb}G   {} {disk_gb}G   {} {user}",
-        s::label("cpus"), s::label("ram"), s::label("disk"), s::label("user"),
+        s::label("cpus"),
+        s::label("ram"),
+        s::label("disk"),
+        s::label("user"),
     );
     println!();
-    println!("  {} {dst}        {}", s::cmd("qvm ip"),      s::dim("# wait ~30s for cloud-init to re-run"), dst = a.dst);
-    println!("  {} {dst}   {}",      s::cmd("qvm ssh-cmd"), s::dim("# same login as source"), dst = a.dst);
+    println!(
+        "  {} {dst}        {}",
+        s::cmd("vm ip"),
+        s::dim("# wait ~30s for cloud-init to re-run"),
+        dst = a.dst
+    );
+    println!(
+        "  {} {dst}   {}",
+        s::cmd("vm ssh-cmd"),
+        s::dim("# same login as source"),
+        dst = a.dst
+    );
     Ok(())
 }
 
-// ── live mode disk copy (AWS-EBS-style snapshot + blockcommit) ───────────────
-//
-// Steps, in order, with the same error-recovery posture as
-// `export::live_export`:
-//
-//   1. `virsh snapshot-create-as --disk-only --quiesce` on the source.
-//      An overlay file captures writes that arrive during the clone;
-//      the original disk freezes read-only.
-//   2. `qemu-img convert` the frozen original into the destination disk.
-//      No backing file (invariant 3.1).
-//   3. `virsh blockcommit --active --pivot` to merge the overlay back
-//      into the source's original disk so the source is no longer
-//      running on an overlay.
-//
-// If step 2 fails, we abort any in-progress block job, drop the overlay
-// and the partial dst, and surface a clear error pointing at --stop.
-// If step 3 fails, the source is left on the overlay; we surface a
-// LOUD error with manual recovery instructions rather than silently
-// pretending everything's fine — same policy as export.
-fn live_clone_disk(src_name: &str, src_disk: &Path, dst_disk: &Path) -> Result<()> {
-    let overlay = src_disk.with_extension("clone-overlay.qcow2");
-    let _ = std::fs::remove_file(&overlay);
+struct RestartGuard<'a, 'b> {
+    vm: &'a Vm<'b>,
+    name: String,
+    armed: bool,
+}
 
-    let diskspec = format!("vda,file={}", overlay.display());
-    cmd_run("virsh", [
-        "snapshot-create-as", src_name, "_qvm_clone",
-        "--disk-only", "--quiesce", "--no-metadata",
-        "--diskspec", &diskspec,
-    ]).map_err(|e| Error::User(format!(
-        "live snapshot failed: {e}\n  - rerun with --stop for the offline path."
-    )))?;
-
-    let convert_res = run_inherit("qemu-img", [
-        "convert", "-p", "-O", "qcow2",
-        src_disk.to_str().unwrap(),
-        dst_disk.to_str().unwrap(),
-    ]);
-
-    // Always attempt pivot — leaving the source on the overlay is worse
-    // than failing the clone.
-    let pivot_res = run_inherit("virsh", [
-        "blockcommit", src_name, "vda",
-        "--active", "--pivot",
-        "--base", src_disk.to_str().unwrap(),
-        "--top",  overlay.to_str().unwrap(),
-    ]);
-
-    if convert_res.is_err() {
-        let _ = cmd_run("virsh", ["blockjob", src_name, "vda", "--abort"]);
-        let _ = std::fs::remove_file(&overlay);
-        let _ = std::fs::remove_file(dst_disk);
-        return Err(Error::User(
-            "live clone: disk convert failed mid-snapshot. \
-             Source has been restored. Rerun with --stop for a clean offline clone.".into()
-        ));
+impl RestartGuard<'_, '_> {
+    fn restart_now(&mut self) -> Result<()> {
+        if self.armed {
+            self.vm.start(&self.name)?;
+            self.armed = false;
+        }
+        Ok(())
     }
-    if pivot_res.is_err() {
-        return Err(Error::User(format!(
-            "live clone: snapshot was taken and clone disk was written, but \
-             blockcommit --pivot failed. The SOURCE '{src_name}' is RUNNING ON \
-             THE OVERLAY at {}. Clone disk is at {}. Recover the source with:\n  \
-             virsh blockjob {src_name} vda --abort\n  \
-             qvm stop {src_name} ; qvm start {src_name}\n\
-             Or merge manually: virsh blockcommit {src_name} vda --active --pivot.",
-             overlay.display(), dst_disk.display(),
-        )));
+}
+
+impl Drop for RestartGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.vm.start(&self.name);
+        }
     }
-    let _ = std::fs::remove_file(&overlay);
-    Ok(())
 }
 
 /// Pull `passwd: "$6$..."` out of cloud-init user-data.
@@ -351,7 +421,6 @@ pub fn extract_passwd_hash(user_data: &str) -> Option<String> {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("passwd:") {
             let rest = rest.trim();
-            // Strip surrounding quotes if any.
             let unquoted = rest.trim_start_matches('"').trim_end_matches('"');
             if !unquoted.is_empty() {
                 return Some(unquoted.to_string());
@@ -367,29 +436,10 @@ pub fn extract_shell(user_data: &str) -> Option<String> {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("shell:") {
             let s = rest.trim().to_string();
-            if !s.is_empty() { return Some(s); }
+            if !s.is_empty() {
+                return Some(s);
+            }
         }
     }
     None
-}
-
-/// Extract `<libosinfo:os id="http://.../debian/13"/>` short id from
-/// `virsh dumpxml`. Returns just the last path segment (e.g. "debian13"
-/// → mapped to "debian13" or whatever the URI has). Best-effort; falls
-/// back to None so the caller substitutes a generic default.
-pub fn extract_osinfo(xml: &str) -> Option<String> {
-    let pat = "libosinfo:os id=\"";
-    let start = xml.find(pat)? + pat.len();
-    let end = xml[start..].find('"')?;
-    let uri = &xml[start..start + end];
-    // URI looks like http://debian.org/debian/13 or http://fedoraproject.org/fedora/41
-    let segments: Vec<&str> = uri.rsplit('/').collect();
-    if segments.len() >= 2 {
-        // Two segments back from end: distro name; one back: version.
-        let ver = segments[0];
-        let distro = segments[1];
-        Some(format!("{distro}{ver}"))
-    } else {
-        None
-    }
 }

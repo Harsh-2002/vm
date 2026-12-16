@@ -1,16 +1,16 @@
 [package]
-name = "qvm"
+name = "vm"
 version = "0.1.0"
 edition = "2021"
-description = "Thin, opinionated CLI for managing KVM/libvirt VMs, docker-style."
+description = "Self-contained CLI + TUI for managing KVM/QEMU virtual machines."
 license = "MIT"
 
 [lib]
-name = "qvm"
+name = "vm"
 path = "src/lib.rs"
 
 [[bin]]
-name = "qvm"
+name = "vm"
 path = "src/main.rs"
 
 [dependencies]
@@ -19,10 +19,6 @@ clap_complete = "4.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-# `toml` is kept ONLY for the export/import meta sidecar (`qvm-meta.toml`)
-# inside .qvm.tar archives. User-facing config is YAML — see `config.rs`.
-toml = "0.8"
-thiserror = "1"
 rand = "0.8"
 sha-crypt = "0.5"
 ratatui = "0.30.0"
@@ -31,6 +27,8 @@ qrcode = { version = "0.14", default-features = false }
 owo-colors = "4.3.0"
 ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 sha2 = "0.10"
+tar = "0.4"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3
